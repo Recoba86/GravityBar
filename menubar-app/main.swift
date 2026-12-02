@@ -50,9 +50,11 @@ final class SwitcherStore: ObservableObject {
     @AppStorage("playSounds") var playSounds: Bool = true
     @Published var quotaProgress: String?
     @Published var quotaErrors: [String: String] = [:]
+    @Published private(set) var checkingInitialQuotas: Set<String> = []
     @Published var launchAtLogin: Bool = false
 
-    let manifestStore = NativeManifestStore()
+    let manifestStore: NativeManifestStore
+    private let quotaExecutable: String?
     var onStatusUpdated: ((StatusPayload?) -> Void)?
     var onHotkeySettingChanged: ((Bool) -> Void)?
     var onRequestPopoverOpen: (() -> Void)?
@@ -113,7 +115,9 @@ final class SwitcherStore: ObservableObject {
         ]
     }
 
-    init() {
+    init(manifestStore: NativeManifestStore = NativeManifestStore(), quotaExecutable: String? = nil) {
+        self.manifestStore = manifestStore
+        self.quotaExecutable = quotaExecutable
         launchAtLogin = FileManager.default.fileExists(atPath: launchAgentURL.path)
     }
 
@@ -188,6 +192,7 @@ final class SwitcherStore: ObservableObject {
     /// Runs the official CLI once per saved account and publishes each result as it arrives.
     func refresh() async {
         guard !isRefreshing else { return }
+        let initialQuotaKeys = checkingInitialQuotas
         isRefreshing = true
         lastQuotaCheckStartedAt = .now
         defer {
@@ -196,6 +201,7 @@ final class SwitcherStore: ObservableObject {
         }
 
         let store = manifestStore
+        let executable = quotaExecutable
         let progress: @Sendable (Int, Int) async -> Void = { [weak self] current, total in
             await self?.showQuotaProgress(current: current, total: total)
         }
@@ -204,11 +210,12 @@ final class SwitcherStore: ObservableObject {
         }
         let result = await Task.detached {
             await NativeQuotaFetcher.loadStatusPayload(
-                store: store, checkQuotas: true, onProgress: progress, onAccountChecked: update
+                store: store, checkQuotas: true, includesAccount: { !initialQuotaKeys.contains($0) }, executable: executable,
+                onProgress: progress, onAccountChecked: update
             )
         }.value
 
-        quotaErrors = result.errors
+        quotaErrors.merge(result.errors) { _, latest in latest }
         await fetchStatus()
         if let payload = lastPayload, let key = payload.activeKey, result.checkedAccounts.contains(key) {
             evaluateLowQuotaNotification(payload)
@@ -222,6 +229,26 @@ final class SwitcherStore: ObservableObject {
     private func publishQuotaUpdate(for key: String, error: String?) async {
         quotaErrors[key] = error
         await fetchStatus()
+    }
+
+    private func checkInitialQuota(for key: String) {
+        guard checkingInitialQuotas.insert(key).inserted else { return }
+        if accounts.isEmpty {
+            lastQuotaCheckStartedAt = .now
+        }
+
+        let store = manifestStore
+        let executable = quotaExecutable
+        let check = Task.detached(priority: .userInitiated) {
+            await NativeQuotaFetcher.loadStatusPayload(
+                store: store, checkQuotas: true, includesAccount: { $0 == key }, executable: executable
+            )
+        }
+        Task {
+            let result = await check.value
+            await publishQuotaUpdate(for: key, error: result.errors[key])
+            checkingInitialQuotas.remove(key)
+        }
     }
 
     private func fetchStatus() async {
@@ -350,33 +377,36 @@ final class SwitcherStore: ObservableObject {
     }
 
     func saveCurrent(label: String?) async -> Bool {
+        await saveSession(label: label)
+    }
+
+    private func saveSession(label: String?, cliToken: String? = nil, detectedEmail: String? = nil) async -> Bool {
         errorMessage = nil
         let store = manifestStore
-        let currOpt = await Task.detached(priority: .userInitiated) {
-            NativeKeychain.getActiveToken(keychainPath: store.keychainPath)
+        let result = await Task.detached(priority: .userInitiated) { () -> (ok: Bool, error: String, newKey: String?) in
+            guard let token = cliToken ?? NativeKeychain.getActiveToken(keychainPath: store.keychainPath) else {
+                return (false, "No active Antigravity session found in Keychain.", nil)
+            }
+            let email = detectedEmail
+                ?? NativeQuotaFetcher.emailFromToken(token)
+                ?? (cliToken == nil ? label?.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+                ?? "antigravity-account"
+            let saved = store.saveAccount(token: token, email: email, customLabel: label)
+            if saved.ok, cliToken != nil {
+                NativeKeychain.restoreActiveTokenIfMissing(token, keychainPath: store.keychainPath)
+            }
+            return saved
         }.value
 
-        guard let token = currOpt else {
-            errorMessage = "No active Antigravity session found in Keychain."
+        guard result.ok else {
+            errorMessage = result.error
             return false
         }
-        let email = NativeQuotaFetcher.emailFromToken(token)
-            ?? label?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "antigravity-account"
-
-        let result = await Task.detached(priority: .userInitiated) {
-            store.saveAccount(token: token, email: email, customLabel: label)
-        }.value
-
-        if result.0 {
-            playSystemSound("Glass")
-            showToast("Account saved to Keychain")
-            await fetchStatus()
-            return true
-        } else {
-            errorMessage = result.1
-            return false
-        }
+        playSystemSound("Glass")
+        showToast("Account saved to Keychain")
+        if let key = result.newKey { checkInitialQuota(for: key) }
+        await fetchStatus()
+        return true
     }
 
     func removeAccount(_ key: String) async {
@@ -664,32 +694,14 @@ final class SwitcherStore: ObservableObject {
     }
 
     func finishWizardSave() async {
+        guard !wizardBusy else { return }
         wizardBusy = true
-        var ok = false
-        if let cliToken = pendingOfficialToken {
-            let store = manifestStore
-            let fallbackEmail = wizardDetectedEmail ?? "antigravity-account"
-            let label = wizardNewLabel
-            let res = await Task.detached(priority: .userInitiated) { () -> (Bool, String) in
-                let saved = store.saveAccount(token: cliToken, email: fallbackEmail, customLabel: label)
-                if saved.0 {
-                    NativeKeychain.restoreActiveTokenIfMissing(cliToken, keychainPath: store.keychainPath)
-                }
-                return saved
-            }.value
-            if res.0 {
-                ok = true
-                playSystemSound("Glass")
-                showToast("Account saved to Keychain")
-                await fetchStatus()
-            } else {
-                errorMessage = res.1
-            }
-        } else {
-            ok = await saveCurrent(label: wizardNewLabel)
-        }
+        let saved = await saveSession(
+            label: wizardNewLabel, cliToken: pendingOfficialToken,
+            detectedEmail: pendingOfficialToken == nil ? nil : wizardDetectedEmail
+        )
         wizardBusy = false
-        if ok {
+        if saved {
             cancelWizardLogin(restoreBackup: false)
             screen = .accounts
         }

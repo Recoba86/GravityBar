@@ -222,7 +222,7 @@ struct AccountsMainView: View {
                                 isPendingConfirm: store.pendingConfirmKey == account.key,
                                 isSwitching: store.switchingKey == account.key,
                                 isAnySwitching: store.switchingKey != nil,
-                                isSyncing: store.isLoading || store.isRefreshing,
+                                isSyncing: store.isLoading || store.isRefreshing || store.checkingInitialQuotas.contains(account.key),
                                 quotaError: store.quotaErrors[account.key],
                                 onToggleExpand: { store.toggleExpanded(account.key) },
                                 onConfirmSwitch: {

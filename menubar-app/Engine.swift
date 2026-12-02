@@ -367,6 +367,7 @@ final class NativeManifestStore: @unchecked Sendable {
     let cacheURL: URL
     let keychainPath: String?
     private let lock = NSLock()
+    private var quotaChecksInFlight: Set<String> = []
 
     init(accountsDir: URL? = nil, keychainPath: String? = nil) {
         let dir = accountsDir ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/accounts")
@@ -656,15 +657,15 @@ final class NativeManifestStore: @unchecked Sendable {
         return Self.findAccountKeyByEmail(manifest: manifest, email: currId.email)
     }
 
-    func saveAccount(token: String, email: String, customLabel: String?) -> (Bool, String) {
+    func saveAccount(token: String, email: String, customLabel: String?) -> (ok: Bool, error: String, newKey: String?) {
         lock.lock()
         defer { lock.unlock() }
-        guard let storeLock = acquireManifestLock() else { return (false, "Could not lock the saved account list.") }
+        guard let storeLock = acquireManifestLock() else { return (false, "Could not lock the saved account list.", nil) }
         defer { try? storeLock.close() }
 
         let key = (customLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? customLabel! : email)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return (false, "Account label cannot be empty.") }
+        guard !key.isEmpty else { return (false, "Account label cannot be empty.", nil) }
 
         var manifest = _loadManifestUnlocked(migrate: true)
         let existing = manifest[key]
@@ -675,7 +676,7 @@ final class NativeManifestStore: @unchecked Sendable {
             let newRefresh = Self.extractTokenIdentity(cleanToken).refreshToken
             let sameEmail = email.contains("@") && existing.email?.caseInsensitiveCompare(email) == .orderedSame
             guard savedToken == cleanToken || sameEmail || (oldRefresh != nil && oldRefresh == newRefresh) else {
-                return (false, "Account label '\(key)' is already in use. Choose a different label.")
+                return (false, "Account label '\(key)' is already in use. Choose a different label.", nil)
             }
         }
         let usedIDs = Set(manifest.filter { $0.key != key }.values.compactMap {
@@ -700,7 +701,7 @@ final class NativeManifestStore: @unchecked Sendable {
         let rb = ok ? NativeKeychain.get(service: NativeKeychain.savedService, account: sid, keychainPath: keychainPath) : nil
         guard ok && rb?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanToken else {
             if ok { restoreSavedCredential() }
-            return (false, err.isEmpty ? "Keychain verification failed." : err)
+            return (false, err.isEmpty ? "Keychain verification failed." : err, nil)
         }
 
         let df = DateFormatter()
@@ -724,13 +725,13 @@ final class NativeManifestStore: @unchecked Sendable {
             try _saveManifestUnlocked(manifest)
         } catch {
             restoreSavedCredential()
-            return (false, error.localizedDescription)
+            return (false, error.localizedDescription, nil)
         }
 
         if let safeOld = resolveSafeAccountPath(oldTF) {
             shredAndRemoveFile(safeOld)
         }
-        return (true, "")
+        return (true, "", existing == nil ? key : nil)
     }
 
     func removeAccount(key: String) -> (Bool, String) {
@@ -885,6 +886,14 @@ final class NativeManifestStore: @unchecked Sendable {
         try? _saveManifestUnlocked(updated)
     }
 
+    func beginQuotaCheck(id: String) -> Bool {
+        lock.withLock { quotaChecksInFlight.insert(id).inserted }
+    }
+
+    func endQuotaCheck(id: String) {
+        lock.withLock { _ = quotaChecksInFlight.remove(id) }
+    }
+
     func recordQuota(key: String, entry: ManifestEntry, token: String, usage: UsageInfo, updatedToken: String?) throws -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -930,7 +939,7 @@ final class NativeManifestStore: @unchecked Sendable {
 
 // GravityBar never calls Google's internal APIs, refreshes OAuth tokens itself,
 // or presents itself as another client. Quota comes only from `agy -p /quota`,
-// run by the official CLI under its own identity and only on a user request.
+// run by the official CLI under its own identity.
 enum NativeQuotaFetcher {
     /// Pause between accounts during a manual "check all" so requests don't arrive in a burst.
     static let interAccountDelaySeconds: UInt64 = 6
@@ -1318,6 +1327,7 @@ enum NativeQuotaFetcher {
     static func loadStatusPayload(
         store: NativeManifestStore,
         checkQuotas: Bool,
+        includesAccount: @Sendable (String) -> Bool = { _ in true },
         executable: String? = nil,
         onProgress: (@Sendable (Int, Int) async -> Void)? = nil,
         onAccountChecked: (@Sendable (String, String?) async -> Void)? = nil
@@ -1336,7 +1346,7 @@ enum NativeQuotaFetcher {
         var checkedAccounts: Set<String> = []
 
         if checkQuotas {
-            let keys = manifest.keys.sorted()
+            let keys = manifest.keys.filter(includesAccount).sorted()
             let agy = executable ?? OfficialAgyLoginSession.findAgyExecutable()
             for (idx, key) in keys.enumerated() {
                 if idx > 0 {
@@ -1350,6 +1360,9 @@ enum NativeQuotaFetcher {
                     await onAccountChecked?(key, message)
                     continue
                 }
+                let checkID = "\(entry.secretID ?? key):\(NativeManifestStore.sha256Hex(tok))"
+                guard store.beginQuotaCheck(id: checkID) else { continue }
+                defer { store.endQuotaCheck(id: checkID) }
                 let result = await runQuotaCheck(
                     tokenStr: tok,
                     knownEmail: entry.email,
@@ -2555,6 +2568,34 @@ enum NativeSelfTest {
                   check(failedAccount?.usage?.daily?.remainingPct == 75 && failedAccount?.usage?.checkedAt == previousCheckedAt,
                         "failed quota preserves the account's previous result and timestamp") else { return 1 }
             print("PASS: quota results publish progressively and failures preserve the previous quota")
+
+            let newToken = "go-keyring-base64:" + Data(#"{"token":{"access_token":"new-fixture"}}"#.utf8).base64EncodedString()
+            try """
+            #!/bin/sh
+            if /usr/bin/grep -q new-fixture "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"; then
+                echo '\(response)'
+            else
+                touch "${0%/*}/unexpected-quota-check"
+                exit 1
+            fi
+            """.write(to: stub, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
+            guard check(NativeKeychain.setActiveToken(newToken, keychainPath: keychainPath).0,
+                        "prepare an unsaved active session") else { return 1 }
+            let switcher = await SwitcherStore(manifestStore: store, quotaExecutable: stub.path)
+            guard check(await switcher.saveCurrent(label: "  Newly Saved  "), "save the new account") else { return 1 }
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(3))
+            var savedAccount = await switcher.accounts.first { $0.key == "Newly Saved" }
+            while savedAccount?.usage == nil && clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+                savedAccount = await switcher.accounts.first { $0.key == "Newly Saved" }
+            }
+            guard check(savedAccount?.usage?.daily?.remainingPct == 50 && savedAccount?.usage?.checkedAt != nil,
+                        "saving an account immediately publishes its first quota"),
+                  check(!fm.fileExists(atPath: dir.appendingPathComponent("unexpected-quota-check").path),
+                        "saving an account checks only that account") else { return 1 }
+            print("PASS: saving an account immediately checks and publishes its quota")
             return 0
         } catch {
             fputs("FAIL: Could not run quota process fixtures: \(error)\n", stderr)
@@ -2658,7 +2699,7 @@ enum NativeSelfTest {
         guard check(migrated["legacy@example.invalid"]?.tokenFile == nil, "token_file cleared") else { return 1 }
         guard check(NativeManifestStore.validateSecretID(migrated["legacy@example.invalid"]?.secretID), "secret_id assigned") else { return 1 }
 
-        let (svOk, svErr) = store.saveAccount(token: t2, email: "work@company.com", customLabel: "Work")
+        let (svOk, svErr, _) = store.saveAccount(token: t2, email: "work@company.com", customLabel: "Work")
         guard check(svOk, "saveAccount failed: \(svErr)") else { return 1 }
         guard check(store.setPinned(key: "Work", pinned: true).0, "setPinned") else { return 1 }
         guard check(store.setPlanLabel(key: "Work", planLabel: "Antigravity Pro").0, "setPlanLabel") else { return 1 }
