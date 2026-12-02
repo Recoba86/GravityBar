@@ -1314,12 +1314,13 @@ enum NativeQuotaFetcher {
     }
 
 
-    /// Builds the account list. Network work happens only when `checkQuotas` is true
-    /// (the user pressed "Check Quotas"); otherwise the last saved results are shown.
+    /// Builds the account list and optionally checks each saved account through the CLI.
     static func loadStatusPayload(
         store: NativeManifestStore,
         checkQuotas: Bool,
-        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+        executable: String? = nil,
+        onProgress: (@Sendable (Int, Int) async -> Void)? = nil,
+        onAccountChecked: (@Sendable (String, String?) async -> Void)? = nil
     ) async -> (payload: StatusPayload, errors: [String: String], checkedAccounts: Set<String>) {
         var manifest = store.loadManifest(migrate: true)
         let initialToken = NativeKeychain.getActiveToken(keychainPath: store.keychainPath)
@@ -1336,26 +1337,32 @@ enum NativeQuotaFetcher {
 
         if checkQuotas {
             let keys = manifest.keys.sorted()
+            let agy = executable ?? OfficialAgyLoginSession.findAgyExecutable()
             for (idx, key) in keys.enumerated() {
                 if idx > 0 {
                     try? await Task.sleep(nanoseconds: interAccountDelaySeconds * 1_000_000_000)
                 }
                 if Task.isCancelled { break }
-                onProgress?(idx + 1, keys.count)
+                await onProgress?(idx + 1, keys.count)
                 guard let entry = manifest[key], let tok = store.getAccountToken(entry) else {
-                    errors[key] = "Saved credential is missing from Keychain."
+                    let message = "Saved credential is missing from Keychain."
+                    errors[key] = message
+                    await onAccountChecked?(key, message)
                     continue
                 }
                 let result = await runQuotaCheck(
                     tokenStr: tok,
                     knownEmail: entry.email,
-                    savedPlanLabel: entry.planLabel
+                    savedPlanLabel: entry.planLabel,
+                    executable: agy
                 )
+                var publishedKey = key
                 switch result {
                 case .success(let r):
                     do {
                         if let recordedKey = try store.recordQuota(key: key, entry: entry, token: tok, usage: r.usage, updatedToken: r.updatedToken) {
                             checkedAccounts.insert(recordedKey)
+                            publishedKey = recordedKey
                         } else {
                             errors[key] = "Saved account changed during the check. Check again."
                         }
@@ -1371,6 +1378,7 @@ enum NativeQuotaFetcher {
                     }
                     break
                 }
+                await onAccountChecked?(publishedKey, errors[publishedKey])
             }
             manifest = store.loadManifest(migrate: false)
         }
@@ -2408,7 +2416,7 @@ enum QuotaHelpers {
 
     static func relativeSyncText(lastUpdated: Date?, isRefreshing: Bool) -> String {
         if isRefreshing { return "Checking quotas..." }
-        guard let dt = lastUpdated else { return "Press Check for quotas" }
+        guard let dt = lastUpdated else { return "No quota checked yet" }
         let secs = Int(Date().timeIntervalSince(dt))
         if secs < 60 { return "Checked just now" }
         if secs < 3600 { return "Checked \(secs / 60)m ago" }
@@ -2461,6 +2469,14 @@ enum NativeSelfTest {
         return true
     }
 
+    private static func deleteTestKeychain(_ path: String) {
+        let security = Process()
+        security.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        security.arguments = ["delete-keychain", path]
+        security.standardError = FileHandle.nullDevice
+        if (try? security.run()) != nil { security.waitUntilExit() }
+    }
+
     static func runQuotaProcessTests() async -> Int32 {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("gravitybar_quota_test_\(UUID().uuidString)")
@@ -2492,6 +2508,53 @@ enum NativeSelfTest {
                   check(inheritedOutput == nil && ProcessInfo.processInfo.systemUptime - started < 2,
                         "quota result does not wait for inherited output to close") else { return 1 }
             print("PASS: native quota CLI execution, timeout, and diagnostics")
+
+            let keychainPath = dir.appendingPathComponent("quota-test.keychain-db").path
+            defer { deleteTestKeychain(keychainPath) }
+            for command in ["create-keychain", "unlock-keychain"] {
+                let security = Process()
+                security.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+                security.arguments = [command, "-p", "testpass", keychainPath]
+                try security.run()
+                security.waitUntilExit()
+                guard check(security.terminationStatus == 0, "prepare isolated quota test Keychain") else { return 1 }
+            }
+            let store = NativeManifestStore(accountsDir: dir.appendingPathComponent("accounts"), keychainPath: keychainPath)
+            let secondToken = "go-keyring-base64:" + Data(#"{"token":{"access_token":"second-fixture"}}"#.utf8).base64EncodedString()
+            guard check(store.saveAccount(token: token, email: "first@example.invalid", customLabel: "First").0, "save first fixture account"),
+                  check(store.saveAccount(token: secondToken, email: "second@example.invalid", customLabel: "Second").0, "save second fixture account") else { return 1 }
+            let previousResponse = Data(response.replacingOccurrences(of: "0.5", with: "0.75").utf8)
+            guard let second = store.loadManifest()["Second"],
+                  let previousQuota = NativeQuotaFetcher.parseQuotaJSON(previousResponse, resolvedEmail: nil, savedPlanLabel: nil),
+                  try store.recordQuota(key: "Second", entry: second, token: secondToken, usage: previousQuota, updatedToken: nil) == "Second",
+                  let previousCheckedAt = store.loadUsageCache()["Second"]?.checkedAt else { return 1 }
+            let firstPublished = dir.appendingPathComponent("first-published")
+            try """
+            #!/bin/sh
+            if /usr/bin/grep -q second-fixture "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"; then
+                [ -f "${0%/*}/first-published" ] || exit 1
+                echo 'Authentication required' >&2
+                exit 1
+            fi
+            echo '\(response)'
+            """.write(to: stub, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
+            let batch = await NativeQuotaFetcher.loadStatusPayload(
+                store: store, checkQuotas: true, executable: stub.path,
+                onAccountChecked: { key, error in
+                    let cache = store.loadUsageCache()
+                    if key == "First", error == nil, cache["First"]?.daily?.remainingPct == 50 {
+                        try? Data().write(to: firstPublished)
+                    }
+                }
+            )
+            let failedAccount = batch.payload.accounts.first(where: { $0.key == "Second" })
+            guard check(fm.fileExists(atPath: firstPublished.path), "first quota is published before the second CLI call"),
+                  check(batch.checkedAccounts == ["First"], "failed quota does not discard an earlier success"),
+                  check(batch.errors["Second"] == "Sign-in expired. Add this account again.", "batch reports the failed account"),
+                  check(failedAccount?.usage?.daily?.remainingPct == 75 && failedAccount?.usage?.checkedAt == previousCheckedAt,
+                        "failed quota preserves the account's previous result and timestamp") else { return 1 }
+            print("PASS: quota results publish progressively and failures preserve the previous quota")
             return 0
         } catch {
             fputs("FAIL: Could not run quota process fixtures: \(error)\n", stderr)
@@ -2507,6 +2570,7 @@ enum NativeSelfTest {
         let kcPath = tmpRoot.appendingPathComponent("test.keychain-db").path
 
         defer {
+            deleteTestKeychain(kcPath)
             try? fm.removeItem(at: tmpRoot)
         }
 

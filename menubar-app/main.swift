@@ -8,6 +8,8 @@ import SwiftUI
 
 @MainActor
 final class SwitcherStore: ObservableObject {
+    static let quotaRefreshInterval: Duration = .seconds(5 * 60)
+
     @Published var accounts: [AccountItem] = []
     @Published var activeKey: String?
     @Published var hasActiveSession: Bool = false
@@ -59,7 +61,7 @@ final class SwitcherStore: ObservableObject {
     private var lastPayload: StatusPayload?
     private var statusRequestID = 0
     private var appliedStatusRequestID = 0
-    private var refreshRequestID: Int?
+    private var lastQuotaCheckStartedAt: ContinuousClock.Instant?
     private var toastTask: Task<Void, Never>?
     private var wizardPollTask: Task<Void, Never>?
     private var agyTask: Task<Void, Never>?
@@ -176,56 +178,70 @@ final class SwitcherStore: ObservableObject {
         await fetchStatus()
     }
 
-    /// Manual "Check Quotas": runs the official CLI once per account, a few seconds apart.
-    func refresh() async {
-        guard !isRefreshing else { return }
-        await fetchStatus(checkQuotas: true)
+    func refreshIfDue() async {
+        guard !accounts.isEmpty, screen != .addWizard, switchingKey == nil else { return }
+        if let started = lastQuotaCheckStartedAt,
+           started.duration(to: .now) < Self.quotaRefreshInterval { return }
+        await refresh()
     }
 
-    private func fetchStatus(checkQuotas: Bool = false) async {
-        if checkQuotas && isRefreshing { return }
-        statusRequestID += 1
-        let requestID = statusRequestID
-        if checkQuotas {
-            refreshRequestID = requestID
-            isRefreshing = true
-            quotaProgress = nil
-            quotaErrors = [:]
-        }
-        let store = manifestStore
-        let progress: @Sendable (Int, Int) -> Void = { [weak self] done, total in
-            Task { @MainActor in
-                guard let self, self.refreshRequestID == requestID else { return }
-                self.quotaProgress = "Checking \(done)/\(total)…"
-            }
-        }
-        let result = await Task.detached(priority: .userInitiated) {
-            await NativeQuotaFetcher.loadStatusPayload(
-                store: store, checkQuotas: checkQuotas, onProgress: checkQuotas ? progress : nil
-            )
-        }.value
-
-        if refreshRequestID == requestID {
-            refreshRequestID = nil
+    /// Runs the official CLI once per saved account and publishes each result as it arrives.
+    func refresh() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        lastQuotaCheckStartedAt = .now
+        defer {
             isRefreshing = false
             quotaProgress = nil
         }
-        isLoading = false
-        if checkQuotas {
-            quotaErrors = result.errors
+
+        let store = manifestStore
+        let progress: @Sendable (Int, Int) async -> Void = { [weak self] current, total in
+            await self?.showQuotaProgress(current: current, total: total)
         }
-        guard requestID > appliedStatusRequestID else {
-            if checkQuotas { await fetchStatus() }
-            return
+        let update: @Sendable (String, String?) async -> Void = { [weak self] key, error in
+            await self?.publishQuotaUpdate(for: key, error: error)
         }
-        appliedStatusRequestID = requestID
-        applyPayload(result.payload)
-        if let key = result.payload.activeKey, result.checkedAccounts.contains(key) {
-            evaluateLowQuotaNotification(result.payload)
+        let result = await Task.detached {
+            await NativeQuotaFetcher.loadStatusPayload(
+                store: store, checkQuotas: true, onProgress: progress, onAccountChecked: update
+            )
+        }.value
+
+        quotaErrors = result.errors
+        await fetchStatus()
+        if let payload = lastPayload, let key = payload.activeKey, result.checkedAccounts.contains(key) {
+            evaluateLowQuotaNotification(payload)
         }
     }
 
+    private func showQuotaProgress(current: Int, total: Int) {
+        quotaProgress = "Checking \(current)/\(total)…"
+    }
+
+    private func publishQuotaUpdate(for key: String, error: String?) async {
+        quotaErrors[key] = error
+        await fetchStatus()
+    }
+
+    private func fetchStatus() async {
+        statusRequestID += 1
+        let requestID = statusRequestID
+        let store = manifestStore
+        let result = await Task.detached(priority: .userInitiated) {
+            await NativeQuotaFetcher.loadStatusPayload(store: store, checkQuotas: false)
+        }.value
+
+        guard requestID > appliedStatusRequestID else { return }
+        appliedStatusRequestID = requestID
+        isLoading = false
+        applyPayload(result.payload)
+    }
+
     private func applyPayload(_ payload: StatusPayload) {
+        let previousOrder = sortedAccounts
+        let selectedKey = isKeyboardNavigating && previousOrder.indices.contains(selectedIndex)
+            ? previousOrder[selectedIndex].key : nil
         lastPayload = payload
         accounts = payload.accounts
         activeKey = payload.activeKey
@@ -239,8 +255,16 @@ final class SwitcherStore: ObservableObject {
         if !accounts.isEmpty {
             isLoading = false
         }
-        if selectedIndex >= sortedAccounts.count {
-            selectedIndex = max(0, sortedAccounts.count - 1)
+        let updatedOrder = sortedAccounts
+        if let selectedKey {
+            if let index = updatedOrder.firstIndex(where: { $0.key == selectedKey }) {
+                selectedIndex = index
+            } else {
+                isKeyboardNavigating = false
+                selectedIndex = 0
+            }
+        } else if selectedIndex >= updatedOrder.count {
+            selectedIndex = max(0, updatedOrder.count - 1)
         }
         onStatusUpdated?(payload)
     }
@@ -780,6 +804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
     private var keyMonitor: Any?
+    private var quotaRefreshTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
@@ -843,15 +868,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if store.enableGlobalHotkey {
             registerGlobalHotkey()
         }
-        UserDefaults.standard.removeObject(forKey: "autoRefreshMinutes")
         UserDefaults.standard.removeObject(forKey: "autoWarmup5hEnabled")
         try? FileManager.default.removeItem(at: store.manifestStore.accountsDir.appendingPathComponent("warmup_state.json"))
         Task {
             await store.loadInitial()
+            if !isWindowMode { await store.refreshIfDue() }
+        }
+        if !isWindowMode {
+            // Check the deadline more often than the refresh interval so a check started
+            // between ticks does not postpone the next one by a full interval.
+            quotaRefreshTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    await self?.store.refreshIfDue()
+                }
+            }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        quotaRefreshTimer?.invalidate()
         unregisterGlobalHotkey()
         removeKeyboardMonitor()
         DistributedNotificationCenter.default().removeObserver(self)
@@ -964,6 +999,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pop.contentViewController?.view.window?.makeKey()
         Task {
             await store.loadInitial()
+            await store.refreshIfDue()
         }
     }
 
