@@ -22,11 +22,10 @@ final class SwitcherStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var toastMessage: String?
     @Published var screen: ActiveScreen = .accounts
-    @Published var lastUpdated: Date?
 
     @Published var selectedIndex: Int = 0
     @Published var isKeyboardNavigating: Bool = false
-    @Published var expandedKeys: Set<String> = []
+    @Published var expandedKey: String?
     @Published var pendingConfirmKey: String?
 
     @Published var wizardStep: Int = 1
@@ -34,6 +33,7 @@ final class SwitcherStore: ObservableObject {
     @Published var wizardNewLabel: String = ""
     @Published var wizardDetectedEmail: String?
     @Published var wizardAuthURL: URL?
+    @Published var wizardAuthURLCopied: Bool = false
     @Published var wizardAuthCodeInput: String = ""
     @Published var wizardVerifyingCode: Bool = false
     @Published var wizardBusy: Bool = false
@@ -48,6 +48,10 @@ final class SwitcherStore: ObservableObject {
     @AppStorage("lowQuotaAlertsEnabled") var lowQuotaAlertsEnabled: Bool = true
     @AppStorage("confirmBeforeSwitch") var confirmBeforeSwitch: Bool = false
     @AppStorage("playSounds") var playSounds: Bool = true
+    @AppStorage("cliAutoStartGemini5h") var autoStartGemini5h = false {
+        didSet { timerStartStatus = nil }
+    }
+    @Published var timerStartStatus: String?
     @Published var quotaProgress: String?
     @Published var quotaErrors: [String: String] = [:]
     @Published private(set) var checkingInitialQuotas: Set<String> = []
@@ -65,6 +69,7 @@ final class SwitcherStore: ObservableObject {
     private var appliedStatusRequestID = 0
     private var lastQuotaCheckStartedAt: ContinuousClock.Instant?
     private var toastTask: Task<Void, Never>?
+    private var copyFeedbackTask: Task<Void, Never>?
     private var wizardPollTask: Task<Void, Never>?
     private var agyTask: Task<Void, Never>?
     private var activeAgySession: OfficialAgyLoginSession?
@@ -84,22 +89,7 @@ final class SwitcherStore: ObservableObject {
     }
 
     var sortedAccounts: [AccountItem] {
-        accounts.sorted { a, b in
-            if a.pinned != b.pinned { return a.pinned && !b.pinned }
-            switch sortMode {
-            case .bestQuota:
-                let sa = QuotaHelpers.minRemaining(for: a.usage)
-                let sb = QuotaHelpers.minRemaining(for: b.usage)
-                if sa != sb { return sa > sb }
-                if a.isActive != b.isActive { return a.isActive && !b.isActive }
-                return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
-            case .activeFirst:
-                if a.isActive != b.isActive { return a.isActive && !b.isActive }
-                return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
-            case .alphabetical:
-                return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
-            }
-        }
+        sortMode.sort(accounts)
     }
 
     private var launchAgentURL: URL {
@@ -152,11 +142,7 @@ final class SwitcherStore: ObservableObject {
     }
 
     func toggleExpanded(_ key: String) {
-        if expandedKeys.contains(key) {
-            expandedKeys.remove(key)
-        } else {
-            expandedKeys.insert(key)
-        }
+        expandedKey = expandedKey == key ? nil : key
     }
 
     func showToast(_ msg: String) {
@@ -189,7 +175,16 @@ final class SwitcherStore: ObservableObject {
         await refresh()
     }
 
-    /// Runs the official CLI once per saved account and publishes each result as it arrives.
+    private var timerStartOptions: NativeQuotaFetcher.TimerStartOptions {
+        .init(enabled: { [weak self] in
+            guard let self else { return false }
+            return self.autoStartGemini5h && self.screen != .addWizard && self.switchingKey == nil
+        }, report: { [weak self] message in
+            self?.timerStartStatus = message
+        })
+    }
+
+    /// Checks each saved account and publishes each result as it arrives.
     func refresh() async {
         guard !isRefreshing else { return }
         let initialQuotaKeys = checkingInitialQuotas
@@ -202,6 +197,7 @@ final class SwitcherStore: ObservableObject {
 
         let store = manifestStore
         let executable = quotaExecutable
+        let timerStart = timerStartOptions
         let progress: @Sendable (Int, Int) async -> Void = { [weak self] current, total in
             await self?.showQuotaProgress(current: current, total: total)
         }
@@ -211,7 +207,7 @@ final class SwitcherStore: ObservableObject {
         let result = await Task.detached {
             await NativeQuotaFetcher.loadStatusPayload(
                 store: store, checkQuotas: true, includesAccount: { !initialQuotaKeys.contains($0) }, executable: executable,
-                onProgress: progress, onAccountChecked: update
+                timerStart: timerStart, onProgress: progress, onAccountChecked: update
             )
         }.value
 
@@ -239,9 +235,10 @@ final class SwitcherStore: ObservableObject {
 
         let store = manifestStore
         let executable = quotaExecutable
+        let timerStart = timerStartOptions
         let check = Task.detached(priority: .userInitiated) {
             await NativeQuotaFetcher.loadStatusPayload(
-                store: store, checkQuotas: true, includesAccount: { $0 == key }, executable: executable
+                store: store, checkQuotas: true, includesAccount: { $0 == key }, executable: executable, timerStart: timerStart
             )
         }
         Task {
@@ -276,8 +273,8 @@ final class SwitcherStore: ObservableObject {
         activeSessionUnsaved = payload.activeSessionUnsaved
         activeEmail = payload.activeEmail
         bestSwitchCandidate = payload.bestSwitchCandidate
-        lastUpdated = accounts.compactMap { $0.usage?.checkedAt }.max().map {
-            Date(timeIntervalSince1970: TimeInterval($0))
+        if let expandedKey, !accounts.contains(where: { $0.key == expandedKey }) {
+            self.expandedKey = nil
         }
         if !accounts.isEmpty {
             isLoading = false
@@ -480,6 +477,9 @@ final class SwitcherStore: ObservableObject {
         wizardNewLabel = ""
         wizardDetectedEmail = nil
         wizardAuthURL = nil
+        wizardAuthURLCopied = false
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
         wizardAuthCodeInput = ""
         wizardVerifyingCode = false
         pendingOfficialToken = nil
@@ -496,6 +496,9 @@ final class SwitcherStore: ObservableObject {
         wizardMode = .agyCli
         wizardBusy = true
         wizardAuthURL = nil
+        wizardAuthURLCopied = false
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
         wizardAuthCodeInput = ""
         wizardVerifyingCode = false
         errorMessage = nil
@@ -522,12 +525,15 @@ final class SwitcherStore: ObservableObject {
                 self.wizardAuthURL = authURL
                 self.wizardBusy = false
                 if !NSWorkspace.shared.open(authURL) {
-                    self.errorMessage = "Couldn't open the browser. Use Re-open Link to try again."
+                    self.errorMessage = "Couldn't open the browser. Use Copy Link or Re-open Link to try again."
                 }
 
                 let res = try await session.waitForCompletion()
                 guard !Task.isCancelled, self.activeAgySession === session else { return }
                 self.activeAgySession = nil
+                self.copyFeedbackTask?.cancel()
+                self.copyFeedbackTask = nil
+                self.wizardAuthURLCopied = false
                 self.wizardVerifyingCode = false
                 self.wizardBusy = false
                 self.pendingOfficialToken = res.token
@@ -539,6 +545,9 @@ final class SwitcherStore: ObservableObject {
             } catch {
                 guard !Task.isCancelled, self.activeAgySession === session else { return }
                 self.activeAgySession = nil
+                self.copyFeedbackTask?.cancel()
+                self.copyFeedbackTask = nil
+                self.wizardAuthURLCopied = false
                 self.wizardBusy = false
                 self.wizardVerifyingCode = false
                 self.wizardStep = 1
@@ -550,7 +559,27 @@ final class SwitcherStore: ObservableObject {
 
     func reopenOfficialAgyURL() {
         if let url = wizardAuthURL {
-            errorMessage = NSWorkspace.shared.open(url) ? nil : "Couldn't open the Google sign-in link."
+            errorMessage = NSWorkspace.shared.open(url) ? nil : "Couldn't open the Google sign-in link. Use Copy Link to open it manually."
+        }
+    }
+
+    func copyOfficialAgyURL() {
+        guard let url = wizardAuthURL else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if pasteboard.setString(url.absoluteString, forType: .string) {
+            errorMessage = nil
+            wizardAuthURLCopied = true
+            showToast("Sign-in link copied")
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if !Task.isCancelled {
+                    self?.wizardAuthURLCopied = false
+                }
+            }
+        } else {
+            errorMessage = "Couldn't copy the Google sign-in link."
         }
     }
 
@@ -578,6 +607,9 @@ final class SwitcherStore: ObservableObject {
         activeAgySession = nil
         pendingOfficialToken = nil
         wizardAuthURL = nil
+        wizardAuthURLCopied = false
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
         wizardAuthCodeInput = ""
         wizardVerifyingCode = false
         wizardBusy = false
@@ -718,6 +750,31 @@ final class SwitcherStore: ObservableObject {
 
     func openUsageDashboard() {
         DashboardBridge.openWebDashboard()
+    }
+}
+
+// MARK: - Account grid navigation
+
+enum AccountGrid {
+    static let columns = 2
+
+    static func destination(from index: Int, count: Int, keyCode: UInt16) -> Int? {
+        guard (0..<count).contains(index) else { return nil }
+        let column = index % columns
+        switch Int(keyCode) {
+        case kVK_LeftArrow:
+            return (index + count - 1) % count
+        case kVK_RightArrow:
+            return (index + 1) % count
+        case kVK_UpArrow:
+            // Wrap within the same column even when the final row is incomplete.
+            let lastRow = (count - 1 - column) / columns
+            return index >= columns ? index - columns : lastRow * columns + column
+        case kVK_DownArrow:
+            return index + columns < count ? index + columns : column
+        default:
+            return nil
+        }
     }
 }
 
@@ -1006,6 +1063,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let pop = popover, let button = statusItem?.button else { return }
         activateApp()
         if !pop.isShown {
+            store.expandedKey = nil
             pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
         pop.contentViewController?.view.window?.makeKey()
@@ -1087,15 +1145,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let sorted = store.sortedAccounts
         guard !sorted.isEmpty else { return false }
 
+        if let index = AccountGrid.destination(from: store.selectedIndex, count: sorted.count, keyCode: event.keyCode) {
+            store.isKeyboardNavigating = true
+            store.selectedIndex = index
+            return true
+        }
+
         switch event.keyCode {
-        case 126: // Up arrow
-            store.isKeyboardNavigating = true
-            store.selectedIndex = (store.selectedIndex - 1 + sorted.count) % sorted.count
-            return true
-        case 125: // Down arrow
-            store.isKeyboardNavigating = true
-            store.selectedIndex = (store.selectedIndex + 1) % sorted.count
-            return true
         case 36, 76: // Return / Enter
             if store.isKeyboardNavigating && store.selectedIndex < sorted.count {
                 let targetKey = sorted[store.selectedIndex].key

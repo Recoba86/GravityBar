@@ -194,6 +194,7 @@ struct AccountsMainView: View {
                                     )
                             }
                             .buttonStyle(.plain)
+                            .help(mode.helpText)
                         }
                     }
                     .padding(2)
@@ -211,54 +212,49 @@ struct AccountsMainView: View {
                 EmptyAccountsView(store: store)
                     .padding(16)
             } else {
-                ScrollView(.vertical, showsIndicators: sorted.count > 3) {
-                    VStack(spacing: 6) {
-                        ForEach(Array(sorted.enumerated()), id: \.element.id) { idx, account in
-                            AccountCardView(
-                                account: account,
-                                indexHint: idx < 9 ? "\(idx + 1)" : nil,
-                                isKeyboardFocused: store.isKeyboardNavigating && store.selectedIndex == idx,
-                                isExpanded: store.expandedKeys.contains(account.key),
-                                isPendingConfirm: store.pendingConfirmKey == account.key,
-                                isSwitching: store.switchingKey == account.key,
-                                isAnySwitching: store.switchingKey != nil,
-                                isSyncing: store.isLoading || store.isRefreshing || store.checkingInitialQuotas.contains(account.key),
-                                quotaError: store.quotaErrors[account.key],
-                                onToggleExpand: { store.toggleExpanded(account.key) },
-                                onConfirmSwitch: {
-                                    store.pendingConfirmKey = nil
-                                    Task { await store.switchTo(account.key, forceConfirmed: true) }
-                                },
-                                onCancelConfirm: { store.pendingConfirmKey = nil },
-                                onTap: {
-                                    if account.isActive && (account.usage?.pools?.isEmpty == false) {
-                                        store.toggleExpanded(account.key)
-                                    } else {
-                                        Task { await store.switchTo(account.key) }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            ForEach(Array(stride(from: 0, to: sorted.count, by: AccountGrid.columns)), id: \.self) { start in
+                                let row = sorted[start...].prefix(AccountGrid.columns)
+                                HStack(alignment: .top, spacing: 6) {
+                                    ForEach(row.indices, id: \.self) { index in
+                                        accountCard(row[index], index: index)
+                                    }
+                                    if row.count == 1 && sorted.count > 1 {
+                                        Color.clear.frame(height: 0)
                                     }
                                 }
-                            )
+                                .id(start)
+                                // The model table needs the full width of the popover.
+                                ForEach(row) { account in
+                                    if store.expandedKey == account.key {
+                                        ExpandedBreakdownView(account: account, quotaError: store.quotaErrors[account.key]) {
+                                            store.toggleExpanded(account.key)
+                                        }
+                                        .id(account.key)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .frame(maxHeight: 460)
+                    .onChange(of: store.expandedKey) { key in
+                        if let key { proxy.scrollTo(key) }
+                    }
+                    .onChange(of: store.selectedIndex) { index in
+                        if store.isKeyboardNavigating && sorted.indices.contains(index) {
+                            proxy.scrollTo(index - index % AccountGrid.columns)
                         }
                     }
-                    .padding(10)
                 }
-                .frame(maxHeight: sorted.count > 3 ? 460 : nil)
             }
 
             Divider().opacity(0.55)
 
-            // Telemetry & Quick Action Strip
+            // Quick actions
             HStack(spacing: 6) {
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.secondary)
-                Text(store.quotaProgress ?? QuotaHelpers.relativeSyncText(lastUpdated: store.lastUpdated, isRefreshing: store.isRefreshing))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
                 if let bestKey = store.bestSwitchCandidate {
                     Button {
                         Task { await store.switchTo(bestKey) }
@@ -281,8 +277,10 @@ struct AccountsMainView: View {
                     .help("Switch to \(bestKey) (highest remaining quota)")
                 }
 
+                Spacer(minLength: 4)
+
                 QuickStripPill(
-                    title: "Check",
+                    title: store.quotaProgress ?? "Check",
                     systemImage: "arrow.clockwise",
                     isBusy: store.isRefreshing
                 ) {
@@ -336,6 +334,27 @@ struct AccountsMainView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
         }
+    }
+
+    private func accountCard(_ account: AccountItem, index: Int) -> some View {
+        AccountCardView(
+            account: account,
+            indexHint: index < 9 ? "\(index + 1)" : nil,
+            isKeyboardFocused: store.isKeyboardNavigating && store.selectedIndex == index,
+            isExpanded: store.expandedKey == account.key,
+            isPendingConfirm: store.pendingConfirmKey == account.key,
+            isSwitching: store.switchingKey == account.key,
+            isAnySwitching: store.switchingKey != nil,
+            isSyncing: store.isLoading || store.isRefreshing || store.checkingInitialQuotas.contains(account.key),
+            hasQuotaError: store.quotaErrors[account.key] != nil,
+            onToggleExpand: { store.toggleExpanded(account.key) },
+            onConfirmSwitch: {
+                store.pendingConfirmKey = nil
+                Task { await store.switchTo(account.key, forceConfirmed: true) }
+            },
+            onCancelConfirm: { store.pendingConfirmKey = nil },
+            onSwitch: { Task { await store.switchTo(account.key) } }
+        )
     }
 }
 
@@ -394,6 +413,16 @@ struct UnsavedSessionBanner: View {
     }
 }
 
+private extension AccountItem {
+    var displayTitle: String { email.isEmpty ? label : email }
+
+    var displaySubtitle: String {
+        let tier = planLabel.isEmpty ? usage?.tier ?? "" : planLabel
+        return [label == displayTitle ? "" : label, tier]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
 struct AccountCardView: View {
     let account: AccountItem
     let indexHint: String?
@@ -403,38 +432,14 @@ struct AccountCardView: View {
     let isSwitching: Bool
     let isAnySwitching: Bool
     let isSyncing: Bool
-    let quotaError: String?
+    let hasQuotaError: Bool
     let onToggleExpand: () -> Void
     let onConfirmSwitch: () -> Void
     let onCancelConfirm: () -> Void
-    let onTap: () -> Void
+    let onSwitch: () -> Void
 
     @StateObject private var hover = HoverState()
     @Environment(\.colorScheme) private var colorScheme
-
-    private var gemini5hPool: QuotaPool? { QuotaHelpers.gemini5hPool(account.usage) }
-    private var geminiWeeklyPool: QuotaPool? { QuotaHelpers.geminiWeeklyPool(account.usage) }
-    private var claude5hPool: QuotaPool? { QuotaHelpers.claude5hPool(account.usage) }
-    private var claudeWeeklyPool: QuotaPool? { QuotaHelpers.claudeWeeklyPool(account.usage) }
-    private var argonPool: QuotaPool? { QuotaHelpers.argonPool(account.usage) }
-
-    private var footerSummaryText: String {
-        var parts: [String] = []
-        if let c5 = claude5hPool, let cw = claudeWeeklyPool, c5.id != cw.id {
-            parts.append("Claude/GPT: \(Int(c5.remainingPct.rounded()))% 5h · \(Int(cw.remainingPct.rounded()))% 7d")
-        } else if let c5 = claude5hPool {
-            parts.append("Claude/GPT: \(Int(c5.remainingPct.rounded()))% left")
-        } else if let cw = claudeWeeklyPool {
-            parts.append("Claude/GPT: \(Int(cw.remainingPct.rounded()))% 7d")
-        }
-        if let argon = argonPool {
-            parts.append("Argon: \(Int(argon.remainingPct.rounded()))%")
-        }
-        if !parts.isEmpty {
-            return parts.joined(separator: " · ")
-        }
-        return "Keychain · \(QuotaHelpers.shortDate(account.savedAt))"
-    }
 
     private var cardTint: Color? {
         if account.isActive {
@@ -447,214 +452,108 @@ struct AccountCardView: View {
     }
 
     private var cardBorder: Color {
-        if isKeyboardFocused {
+        if isKeyboardFocused || isExpanded {
             return Color.accentColor.opacity(0.68)
         }
         if account.isActive {
             return Color.accentColor.opacity(colorScheme == .dark ? 0.35 : 0.24)
         }
-        if hover.isHovered {
-            return Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.09)
-        }
-        return Color.clear
+        return Color.primary.opacity(hover.isHovered ? 0.18 : 0.09)
     }
 
-    private var resolvedTierText: String? {
-        if !account.planLabel.isEmpty { return account.planLabel }
-        if let t = account.usage?.tier, !t.isEmpty { return t }
-        return nil
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                if hasQuotaError {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                        .accessibilityLabel("Quota check failed")
+                }
+                if account.pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9))
+                        .foregroundColor(.accentColor)
+                }
+                Text(account.displayTitle)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(height: 18)
+            .padding(.trailing, 23)
+            .padding(.bottom, 2)
+
+            QuotaBarRow(title: "5h", pool: QuotaHelpers.gemini5hPool(account.usage), isSyncing: isSyncing)
+            QuotaBarRow(title: "7d", pool: QuotaHelpers.geminiWeeklyPool(account.usage), isSyncing: isSyncing)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var accountAction: some View {
+        if isSwitching {
+            ProgressView().controlSize(.mini)
+                .accessibilityLabel("Switching")
+        } else if account.isActive {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 14))
+                .foregroundColor(.accentColor)
+                .accessibilityLabel("Active account")
+                .allowsHitTesting(false)
+        } else {
+            Button(action: onSwitch) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(hover.isHovered || isKeyboardFocused ? .accentColor : .secondary)
+                    .frame(width: 21, height: 21)
+                    .background(Circle().fill(Color.primary.opacity(0.055)))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isAnySwitching)
+            .accessibilityLabel("Switch to \(account.displayTitle)")
+            .help("Switch to \(account.displayTitle)" + (indexHint.map { " (\($0))" } ?? ""))
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .topTrailing) {
-                Button(action: onTap) {
-                    HStack(alignment: .top, spacing: 11) {
-                        ZStack(alignment: .bottomTrailing) {
-                            Circle()
-                                .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.075))
-                                .frame(width: 36, height: 36)
-                                .overlay(
-                                    Text(QuotaHelpers.monogram(for: account))
-                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                        .foregroundColor(.primary)
-                                )
-
-                            if account.isActive {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: 10, height: 10)
-                                    .overlay(
-                                        Circle()
-                                            .stroke(colorScheme == .dark ? Color(white: 0.14) : Color.white, lineWidth: 1.5)
-                                    )
-                                    .offset(x: 1, y: 1)
-                            }
-                        }
-                        .padding(.top, 2)
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            // Title Row (leaving trailing 22pt space for chevron button)
-                            HStack(alignment: .center, spacing: 5) {
-                                if account.pinned {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: 9.5))
-                                        .foregroundColor(.accentColor)
-                                }
-
-                                Text(account.email.isEmpty ? account.label : account.email)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundColor(.primary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-
-                                if !account.label.isEmpty && account.label != account.email {
-                                    Text(account.label)
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundColor(.secondary)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Capsule().fill(Color.primary.opacity(0.07)))
-                                        .lineLimit(1)
-                                }
-
-                                Spacer(minLength: 4)
-
-                                if isSwitching {
-                                    HStack(spacing: 4) {
-                                        ProgressView().controlSize(.mini)
-                                        Text("Switching")
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                            .foregroundColor(.accentColor)
-                                    }
-                                } else if account.isActive {
-                                    Text("Active")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundColor(.accentColor)
-                                } else if hover.isHovered || isKeyboardFocused {
-                                    HStack(spacing: 3) {
-                                        if let idx = indexHint {
-                                            Text("⌘/\(idx)")
-                                                .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
-                                                .foregroundColor(.secondary)
-                                        }
-                                        Text("Switch →")
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                            .foregroundColor(.accentColor)
-                                    }
-                                }
-                            }
-                            .padding(.trailing, 22)
-
-                            if isExpanded {
-                                HStack(spacing: 6) {
-                                    Text(account.isActive ? "Active · Showing all quotas" : "All quotas breakdown")
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    if let tier = resolvedTierText {
-                                        Text(tier)
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundColor(.secondary)
-                                            .lineLimit(1)
-                                            .layoutPriority(1)
-                                    }
-                                }
-                            } else {
-                                QuotaBarRow(title: "Gem 5h", pool: gemini5hPool, isSyncing: isSyncing)
-                                QuotaBarRow(title: "Gem 7d", pool: geminiWeeklyPool, isSyncing: isSyncing)
-
-                                HStack(spacing: 6) {
-                                    Text(footerSummaryText)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-
-                                    Spacer(minLength: 4)
-
-                                    if let tier = resolvedTierText {
-                                        Text(tier)
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundColor(.secondary)
-                                            .lineLimit(1)
-                                            .layoutPriority(1)
-                                    }
-                                }
-                                .padding(.top, 1)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(isAnySwitching && !isSwitching)
-
-                // Separate sibling button for expanding model breakdown (no nested Button!)
-                if (account.usage?.pools?.isEmpty == false) {
-                    Button(action: onToggleExpand) {
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.secondary)
-                            .frame(width: 24, height: 24)
-                            .background(
-                                Circle().fill(Color.primary.opacity(hover.isHovered ? 0.08 : 0.0))
-                            )
-                            .contentShape(Circle())
-                    }
+                Button(action: onToggleExpand) { summary }
                     .buttonStyle(.plain)
-                    .padding(.top, 8)
-                    .padding(.trailing, 8)
-                    .help(isExpanded ? "Hide all quotas" : "Show all quotas (Gemini, Claude & GPT, Argon)")
-                }
-            }
+                    .accessibilityHint(isExpanded ? "Hide quota details" : "Show quota details")
+                    .help([account.displayTitle, account.displaySubtitle,
+                           isExpanded ? "Hide quota details" : "Show quota details"]
+                        .filter { !$0.isEmpty }.joined(separator: "\n"))
 
-            if quotaError != nil || account.usage != nil {
-                VStack(alignment: .leading, spacing: 3) {
-                    if let checkedAt = account.usage?.checkedAt {
-                        let checked = Date(timeIntervalSince1970: TimeInterval(checkedAt))
-                        Text("Last checked \(checked.formatted(date: .abbreviated, time: .shortened))")
-                            .foregroundStyle(.secondary)
-                    } else if account.usage != nil {
-                        Text("Saved quota snapshot").foregroundStyle(.secondary)
-                    }
-                    if let quotaError {
-                        Text(quotaError).foregroundStyle(.orange)
-                    }
-                }
-                .font(.system(size: 10.5))
-                .padding(.horizontal, 12)
-                .padding(.bottom, 9)
+                accountAction
+                    .frame(width: 26, height: 26)
+                    .padding(.top, 5)
+                    .padding(.trailing, 5)
             }
 
             if isPendingConfirm {
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text("Restart Antigravity and switch?")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.secondary)
-                    Spacer()
-                    Button("Cancel", action: onCancelConfirm)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    Button("Switch", action: onConfirmSwitch)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                    HStack {
+                        Button("Cancel", action: onCancelConfirm)
+                            .buttonStyle(.bordered)
+                        Button("Switch", action: onConfirmSwitch)
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .controlSize(.small)
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
-            }
-
-            if isExpanded, let pools = account.usage?.pools, !pools.isEmpty {
-                Divider().opacity(0.35).padding(.horizontal, 12)
-                ExpandedBreakdownView(pools: pools)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
             }
         }
-        .adaptiveGlassCard(cornerRadius: 14, tint: cardTint, border: cardBorder)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .adaptiveGlassCard(cornerRadius: 11, tint: cardTint, border: cardBorder)
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.12)) {
                 hover.isHovered = hovering
@@ -664,7 +563,9 @@ struct AccountCardView: View {
 }
 
 struct ExpandedBreakdownView: View {
-    let pools: [QuotaPool]
+    let account: AccountItem
+    let quotaError: String?
+    let onClose: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     private struct GroupSection: Identifiable {
@@ -677,8 +578,10 @@ struct ExpandedBreakdownView: View {
     private var sections: [GroupSection] {
         var order: [String] = []
         var grouped: [String: [QuotaPool]] = [:]
+        let usage = account.usage
+        let pools = usage?.pools ?? [usage?.daily, usage?.weekly].compactMap { $0 }
         for p in pools {
-            let key = (p.groupName?.isEmpty == false ? p.groupName! : p.name)
+            let key = p.groupName.flatMap { $0.isEmpty ? nil : $0 } ?? p.name
             if grouped[key] == nil {
                 order.append(key)
                 grouped[key] = [p]
@@ -700,9 +603,47 @@ struct ExpandedBreakdownView: View {
         return .accentColor
     }
 
+    private var checkedText: String {
+        guard let checkedAt = account.usage?.checkedAt else {
+            return account.usage == nil ? "No quota checked yet" : "Saved quota snapshot"
+        }
+        let date = Date(timeIntervalSince1970: TimeInterval(checkedAt))
+        return "Last checked \(date.formatted(date: .abbreviated, time: .standard))"
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1.0)) { _ in
-            VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(account.displayTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if !account.displaySubtitle.isEmpty {
+                        Text(account.displaySubtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Label(checkedText, systemImage: "clock")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close quota details")
+            }
+            if let quotaError {
+                Text(quotaError)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            TimelineView(.periodic(from: .now, by: 1.0)) { _ in
                 ForEach(sections) { section in
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 6) {
@@ -741,11 +682,12 @@ struct ExpandedBreakdownView: View {
                                 }
                                 .frame(height: 4.5)
 
-                                Text("\(Int(pool.remainingPct.rounded()))% left")
+                                Text("\(QuotaHelpers.remainingText(pool.remainingPct, compact: false)) left")
                                     .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                                     .foregroundColor(barColor(for: pool.remainingPct))
                                     .lineLimit(1)
-                                    .frame(width: 62, alignment: .trailing)
+                                    .minimumScaleFactor(0.9)
+                                    .frame(width: 68, alignment: .trailing)
 
                                 if let live = QuotaHelpers.formatLiveCountdown(isoStr: pool.resetIso) {
                                     Text("· \(live)")
@@ -771,6 +713,9 @@ struct ExpandedBreakdownView: View {
                 }
             }
         }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
+            .fill(Color.primary.opacity(0.035)))
     }
 }
 
@@ -794,15 +739,16 @@ struct QuotaBarRow: View {
 
     private var pctText: String {
         guard let p = pool else { return "--" }
-        return "\(Int(p.remainingPct.rounded()))%"
+        return QuotaHelpers.remainingText(p.remainingPct, compact: true)
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
             Text(title)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundColor(.secondary)
-                .frame(width: 50, alignment: .leading)
+                .frame(width: 16, alignment: .leading)
+                .accessibilityLabel("Gemini \(title)")
 
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -819,17 +765,20 @@ struct QuotaBarRow: View {
             .frame(height: 5)
 
             Text(pctText)
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundColor(.secondary)
-                .frame(width: 34, alignment: .trailing)
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundColor(.primary)
+                .frame(width: 33, alignment: .trailing)
 
-            Text(QuotaHelpers.formatResetBadge(pool, isSyncing: isSyncing))
-                .font(.system(size: 11))
+            let reset = QuotaHelpers.formatResetBadge(pool, isSyncing: isSyncing)
+            Text(reset)
+                .font(.system(size: 10))
                 .foregroundColor(.secondary)
                 .lineLimit(1)
-                .frame(minWidth: 112, alignment: .trailing)
+                .minimumScaleFactor(0.9)
+                .frame(width: 70, alignment: .trailing)
+                .help(pool?.resetTime ?? reset)
         }
-        .frame(height: 16)
+        .frame(height: 14)
     }
 }
 
@@ -1258,6 +1207,29 @@ struct AddAccountWizardView: View {
                                     .foregroundColor(.secondary)
                                     .multilineTextAlignment(.center)
 
+                                HStack(spacing: 8) {
+                                    Button {
+                                        store.copyOfficialAgyURL()
+                                    } label: {
+                                        Label(
+                                            store.wizardAuthURLCopied ? "Copied" : "Copy Link",
+                                            systemImage: store.wizardAuthURLCopied ? "checkmark" : "doc.on.doc"
+                                        )
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .help("Copy the sign-in link to open in another browser")
+
+                                    Button {
+                                        store.reopenOfficialAgyURL()
+                                    } label: {
+                                        Label("Re-open Link", systemImage: "arrow.up.right.square")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .help("Open the sign-in link in your default browser")
+                                }
+
                                 TextField("Paste authorization code or redirect URL...", text: $store.wizardAuthCodeInput)
                                     .textFieldStyle(.roundedBorder)
                                     .onSubmit {
@@ -1267,11 +1239,6 @@ struct AddAccountWizardView: View {
                                 HStack(spacing: 8) {
                                     Button("Cancel") {
                                         store.cancelWizardLogin(restoreBackup: true)
-                                    }
-                                    .buttonStyle(.bordered)
-
-                                    Button("Re-open Link") {
-                                        store.reopenOfficialAgyURL()
                                     }
                                     .buttonStyle(.bordered)
 
@@ -1427,10 +1394,21 @@ struct SettingsView: View {
                 Toggle("Play macOS sound effects", isOn: $store.playSounds)
                     .font(.system(size: 12.5))
 
-                Text("Quotas are checked only when you press Check, using the official Antigravity CLI.")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Divider().opacity(0.45)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Toggle("Auto-start 5h Gemini timer", isOn: $store.autoStartGemini5h)
+                        .font(.system(size: 12.5))
+                    Text("Send a short prompt via the official CLI only when both 5h and weekly Gemini quotas are exactly 100% and the timer is idle. Uses quota. At most once every 5 hours per account.")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if store.autoStartGemini5h {
+                        Text(store.timerStartStatus ?? "Waiting for the next check (about every 5 minutes).")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
 
                 Divider().opacity(0.45)
 

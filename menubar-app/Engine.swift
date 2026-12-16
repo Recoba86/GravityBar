@@ -8,14 +8,56 @@ import Security
 
 enum AccountSortMode: String, CaseIterable, Sendable {
     case bestQuota = "best"
+    case weeklyRemaining = "weekly"
     case activeFirst = "active"
     case alphabetical = "alpha"
 
     var title: String {
         switch self {
         case .bestQuota: return "Best"
+        case .weeklyRemaining: return "Weekly"
         case .activeFirst: return "Active"
         case .alphabetical: return "A–Z"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .bestQuota: return "Sort by lowest remaining quota across all model pools"
+        case .weeklyRemaining: return "Sort by remaining weekly (7d) quota"
+        case .activeFirst: return "Show active account first"
+        case .alphabetical: return "Sort alphabetically by account name"
+        }
+    }
+
+    func sort(_ accounts: [AccountItem]) -> [AccountItem] {
+        accounts.sorted { a, b in
+            if a.pinned != b.pinned { return a.pinned && !b.pinned }
+            switch self {
+            case .bestQuota:
+                let sa = QuotaHelpers.minRemaining(for: a.usage)
+                let sb = QuotaHelpers.minRemaining(for: b.usage)
+                if sa != sb { return sa > sb }
+                if a.isActive != b.isActive { return a.isActive && !b.isActive }
+                return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
+            case .weeklyRemaining:
+                let wa = QuotaHelpers.weeklyRemaining(for: a.usage)
+                let wb = QuotaHelpers.weeklyRemaining(for: b.usage)
+                if wa != wb { return wa > wb }
+                let da = QuotaHelpers.gemini5hPool(a.usage)?.remainingPct ?? -1.0
+                let db = QuotaHelpers.gemini5hPool(b.usage)?.remainingPct ?? -1.0
+                if da != db { return da > db }
+                let ma = QuotaHelpers.minRemaining(for: a.usage)
+                let mb = QuotaHelpers.minRemaining(for: b.usage)
+                if ma != mb { return ma > mb }
+                if a.isActive != b.isActive { return a.isActive && !b.isActive }
+                return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
+            case .activeFirst:
+                if a.isActive != b.isActive { return a.isActive && !b.isActive }
+                return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
+            case .alphabetical:
+                return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
+            }
         }
     }
 }
@@ -894,6 +936,30 @@ final class NativeManifestStore: @unchecked Sendable {
         lock.withLock { _ = quotaChecksInFlight.remove(id) }
     }
 
+    /// Reserve the attempt before launching agy. A timeout or crash can still consume quota.
+    func reserveTimerStart(key: String, token: String, now: Date = Date()) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let storeLock = acquireManifestLock() else { throw CocoaError(.fileWriteUnknown) }
+        defer { try? storeLock.close() }
+        guard let entry = _loadManifestUnlocked(migrate: false)[key],
+              getAccountToken(entry) == token else { return false }
+
+        let url = accountsDir.appendingPathComponent("cli_timer_attempts.json")
+        var attempts: [String: Date] = [:]
+        if FileManager.default.fileExists(atPath: url.path) {
+            attempts = try JSONDecoder().decode([String: Date].self, from: Data(contentsOf: url))
+        }
+        attempts = attempts.filter { now.timeIntervalSince($0.value) < 5 * 3600 }
+        let email = Self.extractTokenIdentity(token).email
+            ?? entry.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let id = Self.sha256Hex(email.isEmpty ? (entry.secretID ?? key) : email)
+        guard attempts[id] == nil else { return false }
+        attempts[id] = now
+        try writeSecureFile(url: url, data: JSONEncoder().encode(attempts))
+        return true
+    }
+
     func recordQuota(key: String, entry: ManifestEntry, token: String, usage: UsageInfo, updatedToken: String?) throws -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -1037,8 +1103,9 @@ enum NativeQuotaFetcher {
         reportedWindow: Bool? = nil
     ) -> QuotaPool {
         let clamped = max(0.0, min(1.0, rem))
-        let usedPct = ((1.0 - clamped) * 1000.0).rounded() / 10.0
-        let remPct = (clamped * 1000.0).rounded() / 10.0
+        // Round only for display. A nearly full pool is not an unused window.
+        let usedPct = (1.0 - clamped) * 100.0
+        let remPct = clamped * 100.0
         let fmt = formatCountdownAndShort(resetTime)
         return QuotaPool(
             name: name,
@@ -1110,6 +1177,18 @@ enum NativeQuotaFetcher {
         executable: String? = OfficialAgyLoginSession.findAgyExecutable(),
         timeout: TimeInterval = quotaTimeoutSeconds
     ) async -> Result<(usage: UsageInfo, updatedToken: String?), QuotaCheckError> {
+        let result = await runCLI(tokenStr: tokenStr, arguments: ["-p", "/quota"], executable: executable, timeout: timeout)
+        return result.flatMap { reply in
+            guard let usage = parseQuotaJSON(reply.output, resolvedEmail: knownEmail, savedPlanLabel: savedPlanLabel) else {
+                return .failure(.failed("The Antigravity CLI did not report a quota."))
+            }
+            return .success((usage, reply.updatedToken))
+        }
+    }
+
+    private static func runCLI(
+        tokenStr: String, arguments: [String], executable: String?, timeout: TimeInterval
+    ) async -> Result<(output: Data, updatedToken: String?), QuotaCheckError> {
         guard let agy = executable else { return .failure(.cliNotFound) }
         guard let credData = credentialFileData(from: tokenStr) else { return .failure(.badCredential) }
 
@@ -1142,7 +1221,7 @@ enum NativeQuotaFetcher {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: agy)
-        proc.arguments = ["-p", "/quota", "--output-format", "json", "--print-timeout", "30s"]
+        proc.arguments = arguments + ["--output-format", "json", "--print-timeout", "30s"]
         proc.currentDirectoryURL = root
         proc.environment = quotaEnvironment(home: root.path, shimDir: shimDir.path)
         // Files let the check finish even when a child of agy inherits the output descriptors.
@@ -1177,12 +1256,13 @@ enum NativeQuotaFetcher {
         }
         let output = readQuotaOutput(stdoutURL)
         guard proc.terminationStatus == 0,
-              let usage = parseQuotaJSON(output, resolvedEmail: knownEmail, savedPlanLabel: savedPlanLabel) else {
+              let envelope = try? JSONSerialization.jsonObject(with: output) as? [String: Any],
+              (envelope["status"] as? String)?.uppercased() == "SUCCESS" else {
             let text = String(decoding: output + readQuotaOutput(stderrURL), as: UTF8.self)
             if text.contains("accounts.google.com") || text.localizedCaseInsensitiveContains("authentication") {
                 return .failure(.failed("Sign-in expired. Add this account again."))
             }
-            return .failure(.failed("The Antigravity CLI did not report a quota."))
+            return .failure(.failed("The Antigravity CLI did not complete the request."))
         }
 
         var updated: String?
@@ -1191,7 +1271,7 @@ enum NativeQuotaFetcher {
            obj["token"] is [String: Any] {
             updated = "go-keyring-base64:" + newData.base64EncodedString()
         }
-        return .success((usage, updated))
+        return .success((output, updated))
     }
 
     private static func readQuotaOutput(_ url: URL) -> Data {
@@ -1226,11 +1306,12 @@ enum NativeQuotaFetcher {
                 let rem: Double
                 if let value = b["remaining_fraction"] {
                     guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-                          number.doubleValue.isFinite else { continue }
+                          (0...1).contains(number.doubleValue) else { continue }
                     rem = number.doubleValue
                 } else {
                     rem = 0 // The CLI omits zero-valued fractions in its JSON.
                 }
+                if let reset = b["reset_time"], !(reset is String), !(reset is NSNull) { continue }
                 var resetTime = b["reset_time"] as? String
                 // An unused window reports the Unix epoch; treat that as "no reset scheduled".
                 if let rt = resetTime, let d = parseISODate(rt), d.timeIntervalSince1970 <= 0 {
@@ -1323,12 +1404,96 @@ enum NativeQuotaFetcher {
     }
 
 
+    // Only a just-completed CLI quota check may trigger a model request.
+    static func timerCanStart(_ usage: UsageInfo, previous: UsageInfo? = nil, now: Date = Date()) -> Bool {
+        guard let pool = QuotaHelpers.gemini5hPool(usage, requireReportedWindow: true),
+              pool.remainingPct == 100, pool.usedPct == 0,
+              let weekly = QuotaHelpers.geminiWeeklyPool(usage),
+              weekly.reportedWindow == true, weekly.remainingPct == 100, weekly.usedPct == 0,
+              weekly.groupName == pool.groupName else { return false }
+        guard let iso = pool.resetIso, !iso.isEmpty else { return true }
+        guard let reset = parseISODate(iso) else { return false }
+        if reset <= now { return true }
+
+        // The CLI also reports a full idle bucket as "now + 5h" on every check.
+        // Require two distinct observations so a single new, fixed timer never qualifies.
+        guard let previous, let checked = previous.checkedAt,
+              let prior = QuotaHelpers.gemini5hPool(previous, requireReportedWindow: true),
+              prior.groupName == pool.groupName, prior.remainingPct == 100, prior.usedPct == 0,
+              let priorISO = prior.resetIso, let priorReset = parseISODate(priorISO) else { return false }
+        let priorCheck = Date(timeIntervalSince1970: TimeInterval(checked))
+        let elapsed = now.timeIntervalSince(priorCheck)
+        let duration: TimeInterval = 5 * 3600
+        return (15...900).contains(elapsed)
+            && abs(priorReset.timeIntervalSince(priorCheck) - duration) <= 5
+            && abs(reset.timeIntervalSince(now) - duration) <= 5
+            && abs(reset.timeIntervalSince(priorReset) - elapsed) <= 5
+    }
+
+    struct TimerStartOptions: Sendable {
+        let enabled: @MainActor @Sendable () -> Bool
+        let report: @MainActor @Sendable (String) -> Void
+    }
+
+    private static func startTimerIfNeeded(
+        store: NativeManifestStore, key: String, entry: ManifestEntry, token: String,
+        usage: UsageInfo, previous: UsageInfo?, executable: String?, options: TimerStartOptions
+    ) async {
+        guard !Task.isCancelled, await options.enabled(), timerCanStart(usage, previous: previous) else { return }
+        do {
+            guard try store.reserveTimerStart(key: key, token: token) else { return }
+        } catch {
+            await options.report("Could not save timer state. No message sent.")
+            return
+        }
+        guard !Task.isCancelled, await options.enabled() else { return }
+        await options.report("\(key) · Sending a short Gemini prompt…")
+        let result = await runCLI(
+            tokenStr: token,
+            arguments: ["-p", "Reply only with OK. Do not use tools or access files.", "--model", "gemini-4-hydrogen-low"],
+            executable: executable, timeout: quotaTimeoutSeconds
+        )
+        switch result {
+        case .failure(let error):
+            await options.report("\(key) · \(error.localizedDescription)")
+        case .success(let reply):
+            if let updated = reply.updatedToken {
+                store.persistRefreshedToken(accountKey: key, newToken: updated, replacingSavedToken: token)
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: reply.output) as? [String: Any],
+                  let response = json["response"] as? String,
+                  !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                await options.report("\(key) · No Gemini response. Timer unconfirmed.")
+                return
+            }
+            // A future reset alone can be the moving five-hour placeholder.
+            let current = reply.updatedToken ?? token
+            guard let saved = store.loadManifest(migrate: false)[key], store.getAccountToken(saved) == current else {
+                await options.report("Saved account changed. Timer not verified.")
+                return
+            }
+            let check = await runQuotaCheck(tokenStr: current, knownEmail: entry.email,
+                                            savedPlanLabel: entry.planLabel, executable: executable)
+            if case .success(let verified) = check,
+               let recorded = try? store.recordQuota(key: key, entry: saved, token: current,
+                                                    usage: verified.usage, updatedToken: verified.updatedToken),
+               let pool = QuotaHelpers.gemini5hPool(verified.usage, requireReportedWindow: true),
+               pool.remainingPct < 100, let iso = pool.resetIso,
+               let reset = parseISODate(iso), reset > Date() {
+                await options.report("\(recorded) · Next reset \(reset.formatted(date: .abbreviated, time: .shortened))")
+            } else {
+                await options.report("\(key) · Message sent. Timer not yet confirmed.")
+            }
+        }
+    }
+
     /// Builds the account list and optionally checks each saved account through the CLI.
     static func loadStatusPayload(
         store: NativeManifestStore,
         checkQuotas: Bool,
         includesAccount: @Sendable (String) -> Bool = { _ in true },
         executable: String? = nil,
+        timerStart: TimerStartOptions? = nil,
         onProgress: (@Sendable (Int, Int) async -> Void)? = nil,
         onAccountChecked: (@Sendable (String, String?) async -> Void)? = nil
     ) async -> (payload: StatusPayload, errors: [String: String], checkedAccounts: Set<String>) {
@@ -1346,6 +1511,7 @@ enum NativeQuotaFetcher {
         var checkedAccounts: Set<String> = []
 
         if checkQuotas {
+            let previousUsage = timerStart == nil ? [:] : store.loadUsageCache()
             let keys = manifest.keys.filter(includesAccount).sorted()
             let agy = executable ?? OfficialAgyLoginSession.findAgyExecutable()
             for (idx, key) in keys.enumerated() {
@@ -1376,6 +1542,12 @@ enum NativeQuotaFetcher {
                         if let recordedKey = try store.recordQuota(key: key, entry: entry, token: tok, usage: r.usage, updatedToken: r.updatedToken) {
                             checkedAccounts.insert(recordedKey)
                             publishedKey = recordedKey
+                            if let timerStart {
+                                await startTimerIfNeeded(
+                                    store: store, key: recordedKey, entry: entry, token: r.updatedToken ?? tok,
+                                    usage: r.usage, previous: previousUsage[key], executable: agy, options: timerStart
+                                )
+                            }
                         } else {
                             errors[key] = "Saved account changed during the check. Check again."
                         }
@@ -2285,18 +2457,6 @@ enum AppIconRenderer {
 // MARK: - Helper Utilities
 
 enum QuotaHelpers {
-    static func monogram(for item: AccountItem) -> String {
-        let source = (item.label.isEmpty ? item.email : item.label).trimmingCharacters(in: .whitespacesAndNewlines)
-        let words = source.split(whereSeparator: { $0 == " " || $0 == "-" || $0 == "_" })
-        if words.count >= 2, let a = words[0].first, let b = words[1].first, !source.contains("@") {
-            return String([a, b]).uppercased()
-        }
-        if let first = source.first {
-            return String(first).uppercased()
-        }
-        return "A"
-    }
-
     private static func isArgonPool(_ p: QuotaPool) -> Bool {
         let g = (p.groupName ?? p.name).lowercased()
         return g.contains("argon")
@@ -2394,12 +2554,33 @@ enum QuotaHelpers {
         return vals.min() ?? -1.0
     }
 
+    static func weeklyRemaining(for usage: UsageInfo?) -> Double {
+        if let pct = geminiWeeklyPool(usage)?.remainingPct {
+            return pct
+        }
+        if let pct = claudeWeeklyPool(usage)?.remainingPct {
+            return pct
+        }
+        if let w = usage?.weekly, isWeeklyWindow(w) {
+            return w.remainingPct
+        }
+        return -1.0
+    }
+
+    static func remainingText(_ pct: Double, compact: Bool) -> String {
+        if pct >= 99.5 && pct < 100 {
+            if compact { return ">99%" }
+            return pct >= 99.995 ? ">99.99%" : String(format: "%.2f%%", pct)
+        }
+        return "\(Int(pct.rounded()))%"
+    }
+
     static func formatResetBadge(_ pool: QuotaPool?, isSyncing: Bool) -> String {
         guard let pool = pool else {
             return isSyncing ? "Syncing..." : "Unavailable"
         }
         if let short = pool.resetShort, !short.isEmpty {
-            return short == "Ready" ? "Ready" : "Resets \(short)"
+            return short
         }
         if let rIn = pool.resetsIn, rIn != "N/A", !rIn.isEmpty {
             return rIn == "Ready to reset" ? "Ready" : "In \(rIn)"
@@ -2421,20 +2602,6 @@ enum QuotaHelpers {
         if d > 0 { return "\(d)d \(h)h \(m)m" }
         if h > 0 { return "\(h)h \(m)m \(s)s" }
         return "\(m)m \(s)s"
-    }
-
-    static func shortDate(_ savedAt: String) -> String {
-        savedAt.split(separator: " ").first.map(String.init) ?? savedAt
-    }
-
-    static func relativeSyncText(lastUpdated: Date?, isRefreshing: Bool) -> String {
-        if isRefreshing { return "Checking quotas..." }
-        guard let dt = lastUpdated else { return "No quota checked yet" }
-        let secs = Int(Date().timeIntervalSince(dt))
-        if secs < 60 { return "Checked just now" }
-        if secs < 3600 { return "Checked \(secs / 60)m ago" }
-        if secs < 86400 { return "Checked \(secs / 3600)h ago" }
-        return "Checked \(secs / 86400)d ago"
     }
 }
 
@@ -2596,6 +2763,125 @@ enum NativeSelfTest {
                   check(!fm.fileExists(atPath: dir.appendingPathComponent("unexpected-quota-check").path),
                         "saving an account checks only that account") else { return 1 }
             print("PASS: saving an account immediately checks and publishes its quota")
+
+            // Exercise real process launches with an isolated Keychain and a local CLI fixture.
+            func quotaJSON(fiveHour: Double = 1, weekly: Double = 1, reset: String = "1970-01-01T00:00:00Z") -> String {
+                #"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":\#(fiveHour),"reset_time":"\#(reset)"},{"window":"weekly","remaining_fraction":\#(weekly)}]}]}}}"#
+            }
+            let idle = quotaJSON()
+            let running = quotaJSON(reset: "2099-01-01T00:00:00Z")
+            func eligible(_ json: String) -> Bool {
+                guard let usage = NativeQuotaFetcher.parseQuotaJSON(Data(json.utf8), resolvedEmail: nil, savedPlanLabel: nil) else { return false }
+                return NativeQuotaFetcher.timerCanStart(usage)
+            }
+            guard check(eligible(idle), "both Gemini quotas are full and idle"),
+                  check(eligible(quotaJSON(reset: "2020-01-01T00:00:00Z")), "expired Gemini reset"),
+                  check(!eligible(running), "future reset blocks generation even at 100%"),
+                  check(!eligible(quotaJSON(reset: "invalid")), "invalid reset blocks generation"),
+                  check(!eligible(idle.replacingOccurrences(of: "weekly", with: "unknown")), "missing weekly quota blocks generation"),
+                  check(!eligible(idle.replacingOccurrences(of: "Gemini", with: "Claude")), "non-Gemini quotas cannot trigger generation")
+            else { return 1 }
+            for fraction in [0.0, 0.6, 0.9999, 0.999999] {
+                guard check(!eligible(quotaJSON(weekly: fraction)), "weekly quota below 100% blocks generation"),
+                      check(!eligible(quotaJSON(fiveHour: fraction)), "five-hour quota below 100% blocks generation")
+                else { return 1 }
+            }
+
+            let lastCheck = Date(timeIntervalSince1970: 1_800_000_000)
+            let nextCheck = lastCheck.addingTimeInterval(300)
+            func fullWindow(at check: Date, offset: TimeInterval = 18000) -> UsageInfo? {
+                let iso = ISO8601DateFormatter().string(from: check.addingTimeInterval(offset))
+                let data = Data(quotaJSON(reset: iso).utf8)
+                var usage = NativeQuotaFetcher.parseQuotaJSON(data, resolvedEmail: nil, savedPlanLabel: nil)
+                usage?.checkedAt = Int(check.timeIntervalSince1970)
+                return usage
+            }
+            guard let old = fullWindow(at: lastCheck), let moving = fullWindow(at: nextCheck),
+                  let fixed = fullWindow(at: nextCheck, offset: 17700),
+                  let nearFull = NativeQuotaFetcher.parseQuotaJSON(
+                    Data(quotaJSON(fiveHour: 0.999428).utf8),
+                    resolvedEmail: nil, savedPlanLabel: nil),
+                  check(!NativeQuotaFetcher.timerCanStart(moving, now: nextCheck), "a single five-hour estimate is ambiguous"),
+                  check(NativeQuotaFetcher.timerCanStart(moving, previous: old, now: nextCheck), "moving idle reset follows check time"),
+                  check(!NativeQuotaFetcher.timerCanStart(fixed, previous: old, now: nextCheck), "a fixed future reset is active"),
+                  check(!NativeQuotaFetcher.timerCanStart(moving, previous: moving, now: nextCheck), "same observation cannot count twice"),
+                  check(!NativeQuotaFetcher.timerCanStart(nearFull, previous: old, now: nextCheck), "small usage prevents a duplicate"),
+                  check(QuotaHelpers.remainingText(99.9428, compact: true) == ">99%", "compact quota distinguishes small usage"),
+                  check(QuotaHelpers.remainingText(99.9857, compact: false) == "99.99%", "details show small usage"),
+                  check(QuotaHelpers.remainingText(100, compact: true) == "100%", "full quota remains exact")
+            else { return 1 }
+            print("PASS: moving CLI reset estimates, fixed timers, and near-full quotas")
+
+            let confirmed = quotaJSON(fiveHour: 0.999428, weekly: 0.999857, reset: "2099-01-01T00:00:00Z")
+            let log = dir.appendingPathComponent("timer-log")
+            try """
+            #!/bin/sh
+            base="${0%/*}"
+            [ "$1" = "-p" ] || exit 2
+            if [ "$2" = "/quota" ]; then
+                echo quota >> "$base/timer-log"
+                if [ -f "$base/weekly-used" ]; then
+                    echo '\(quotaJSON(weekly: 0.9999))'
+                elif [ -f "$base/confirmed" ]; then
+                    echo '\(confirmed)'
+                    rm "$base/confirmed"
+                else
+                    echo '\(idle)'
+                fi
+            else
+                echo prompt >> "$base/timer-log"
+                [ "$3" = "--model" ] && [ "$4" = "gemini-4-hydrogen-low" ] || exit 3
+                [ "$PWD" = "$HOME" ] || [ "$PWD" = "/private$HOME" ] || exit 4
+                grep -q second-fixture "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" || exit 5
+                touch "$base/confirmed"
+                echo '{"status":"SUCCESS","response":"OK"}'
+            fi
+            """.write(to: stub, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
+            func runTimer(_ enabled: Bool, using manifest: NativeManifestStore) async -> UsageInfo? {
+                let result = await NativeQuotaFetcher.loadStatusPayload(
+                    store: manifest, checkQuotas: true, includesAccount: { $0 == "Second" }, executable: stub.path,
+                    timerStart: .init(enabled: { enabled }, report: { _ in })
+                )
+                return result.payload.accounts.first { $0.key == "Second" }?.usage
+            }
+            _ = await runTimer(false, using: store)
+            let disabledLog = try String(contentsOf: log, encoding: .utf8)
+            guard check(disabledLog == "quota\n", "disabled timer runs only a quota check") else { return 1 }
+            let weeklyUsed = dir.appendingPathComponent("weekly-used")
+            try Data().write(to: weeklyUsed)
+            let partial = await runTimer(true, using: store)
+            let partialLog = try String(contentsOf: log, encoding: .utf8)
+            guard check(partial?.daily?.remainingPct == 100 && partial?.weekly?.remainingPct == 99.99,
+                        "a partial weekly quota still updates the card"),
+                  check(partialLog == "quota\nquota\n", "no prompt before weekly renewal") else { return 1 }
+            try fm.removeItem(at: weeklyUsed)
+            let verified = await runTimer(true, using: store)
+            let reopened = NativeManifestStore(accountsDir: store.accountsDir, keychainPath: keychainPath)
+            _ = await runTimer(true, using: reopened)
+            let timerLog = try String(contentsOf: log, encoding: .utf8)
+            let afterCooldown = try reopened.reserveTimerStart(key: "Second", token: secondToken, now: Date().addingTimeInterval(18001))
+            guard check(verified?.daily?.resetIso == "2099-01-01T00:00:00Z", "read back the actual timer from the CLI"),
+                  check(timerLog == "quota\nquota\nquota\nprompt\nquota\nquota\n", "send once after weekly renewal, even across restarts"),
+                  check(afterCooldown, "timer becomes eligible after five hours"),
+                  check(NativeKeychain.getActiveToken(keychainPath: keychainPath) == newToken, "timer preserves active account")
+            else { return 1 }
+            // A failed check cannot use the idle quota still in the cache.
+            try """
+            #!/bin/sh
+            if [ "$2" != "/quota" ]; then touch "${0%/*}/unexpected-prompt"; fi
+            exit 1
+            """.write(to: stub, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
+            let cacheOnly = await NativeQuotaFetcher.loadStatusPayload(
+                store: reopened, checkQuotas: false, executable: stub.path,
+                timerStart: .init(enabled: { true }, report: { _ in })
+            )
+            guard check(cacheOnly.checkedAccounts.isEmpty, "loading the cache never makes requests") else { return 1 }
+            _ = await runTimer(true, using: reopened)
+            guard check(!fm.fileExists(atPath: dir.appendingPathComponent("unexpected-prompt").path),
+                        "failed check never sends a prompt") else { return 1 }
+            print("PASS: opt-in CLI timer, quota guards, verification, and persistent cooldown")
             return 0
         } catch {
             fputs("FAIL: Could not run quota process fixtures: \(error)\n", stderr)
@@ -2858,6 +3144,49 @@ enum NativeSelfTest {
         ]
         guard shortcutChecks.allSatisfy({ $0 }) else { return 1 }
         print("PASS: FieldEditorShortcut Latin, Persian, and Control+V shortcuts")
+
+        // 13. Grid navigation, including a partially filled final row
+        let gridChecks = [
+            check(AccountGrid.destination(from: 0, count: 5, keyCode: 125) == 2, "down advances one row"),
+            check(AccountGrid.destination(from: 0, count: 5, keyCode: 126) == 4, "up wraps to last left card"),
+            check(AccountGrid.destination(from: 1, count: 5, keyCode: 126) == 3, "up skips empty right cell"),
+            check(AccountGrid.destination(from: 3, count: 5, keyCode: 125) == 1, "down skips empty right cell"),
+            check(AccountGrid.destination(from: 0, count: 2, keyCode: 124) == 1, "right moves to second card"),
+            check(AccountGrid.destination(from: 0, count: 5, keyCode: 123) == 4, "left wraps to last card"),
+            check(AccountGrid.destination(from: 0, count: 1, keyCode: 125) == 0, "single card stays selected"),
+            check(AccountGrid.destination(from: 0, count: 0, keyCode: 125) == nil, "empty grid ignores arrows"),
+            check(AccountGrid.destination(from: 0, count: 5, keyCode: 36) == nil, "return stays available for switching")
+        ]
+        guard gridChecks.allSatisfy({ $0 }) else { return 1 }
+        print("PASS: Account grid keyboard navigation")
+
+        // 14. Weekly remaining sort order
+        func makeWeeklyAccount(key: String, fiveHour: Double?, weekly: Double?, claude: Double?, pinned: Bool = false) -> AccountItem {
+            var pools: [QuotaPool] = []
+            if let fiveHour {
+                pools.append(QuotaPool(name: "Gemini 5h", groupName: "Gemini Models", windowLabel: "5h", usedPct: 100 - fiveHour, remainingPct: fiveHour, resetsIn: "1h", resetTime: nil, resetShort: nil, resetSecs: nil, resetIso: nil, models: nil))
+            }
+            if let weekly {
+                pools.append(QuotaPool(name: "Gemini 7d", groupName: "Gemini Models", windowLabel: "weekly", usedPct: 100 - weekly, remainingPct: weekly, resetsIn: "6d", resetTime: nil, resetShort: nil, resetSecs: nil, resetIso: nil, models: nil))
+            }
+            if let claude {
+                pools.append(QuotaPool(name: "Claude 5h", groupName: "Claude Models", windowLabel: "5h", usedPct: 100 - claude, remainingPct: claude, resetsIn: "2h", resetTime: nil, resetShort: nil, resetSecs: nil, resetIso: nil, models: nil))
+            }
+            let usage = pools.isEmpty ? nil : UsageInfo(email: "\(key)@example.invalid", tier: "", daily: nil, weekly: nil, pools: pools)
+            return AccountItem(key: key, label: key, email: "\(key)@example.invalid", savedAt: "", storage: "keychain", isActive: false, pinned: pinned, usage: usage)
+        }
+        let weeklyInputs = [
+            makeWeeklyAccount(key: "zeroWeekly", fiveHour: 100, weekly: 0, claude: 50),
+            makeWeeklyAccount(key: "highWeeklyZeroClaude", fiveHour: 100, weekly: 99.9, claude: 0),
+            makeWeeklyAccount(key: "fullWeeklyLow5h", fiveHour: 40, weekly: 100, claude: 100),
+            makeWeeklyAccount(key: "fullWeeklyHigh5h", fiveHour: 100, weekly: 100, claude: 100),
+            makeWeeklyAccount(key: "noQuota", fiveHour: nil, weekly: nil, claude: nil),
+            makeWeeklyAccount(key: "pinnedLow", fiveHour: 10, weekly: 5, claude: 0, pinned: true)
+        ]
+        let weeklySorted = AccountSortMode.weeklyRemaining.sort(weeklyInputs).map(\.key)
+        guard check(weeklySorted == ["pinnedLow", "fullWeeklyHigh5h", "fullWeeklyLow5h", "highWeeklyZeroClaude", "zeroWeekly", "noQuota"],
+                    "weeklyRemaining sorts pinned first, then 7d remaining desc, then 5h tie-breaker, ignoring depleted Claude pool (got \(weeklySorted))") else { return 1 }
+        print("PASS: Weekly remaining account sorting")
 
         return 0
     }
