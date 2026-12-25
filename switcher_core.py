@@ -1781,68 +1781,116 @@ def set_account_plan(account_key, plan_label):
     print(f"✓ Updated plan for {account_key}: {clean_plan or 'Auto'}")
     return True
 
-def _extract_quota_pair(usage_obj):
-    """Return (min_rem, gemini_rem) tuple for ranking accounts by available quota."""
+def _pool_text(pool, field):
+    """Lowercased pool field, falling back to the pool name."""
+    value = pool.get(field)
+    return str(value if value is not None else pool.get('name') or '').lower()
+
+def _is_gemini_pool(pool):
+    group = _pool_text(pool, 'group_name')
+    return 'gemini' in group and 'argon' not in group
+
+def _is_weekly_pool(pool):
+    window = _pool_text(pool, 'window_label')
+    return 'weekly' in window or '7d' in window
+
+def _gemini_pools(usage_obj):
+    """Return the (5h, weekly) Gemini pools; either may be None."""
     if not isinstance(usage_obj, dict):
-        return None
-    pools = usage_obj.get('pools') or []
-    gem = next(
-        (p for p in pools if isinstance(p, dict)
-         and 'gemini' in (p.get('group_name') or p.get('name') or '').lower()
-         and 'argon' not in (p.get('group_name') or p.get('name') or '').lower()
-         and '5h' in (p.get('window_label') or p.get('name') or '').lower()),
-        None
-    ) or next(
-        (p for p in pools if isinstance(p, dict)
-         and 'gemini' in (p.get('group_name') or p.get('name') or '').lower()
-         and 'argon' not in (p.get('group_name') or p.get('name') or '').lower()),
-        None
-    )
-    if gem is None and isinstance(usage_obj.get('daily'), dict):
-        gem = usage_obj['daily']
+        return None, None
+    def valid(pool):
+        return isinstance(pool, dict) and isinstance(pool.get('remaining_pct'), (int, float))
+    pools = usage_obj.get('pools')
+    if isinstance(pools, list):
+        gemini = [p for p in pools if valid(p) and _is_gemini_pool(p)]
+        def is_5h(pool):
+            window = _pool_text(pool, 'window_label')
+            return '5h' in window or 'five hour' in window
+        five = next((p for p in gemini if is_5h(p)), None) or next(
+            (p for p in gemini if p.get('window_label') is None and not _is_weekly_pool(p)), None)
+        return five, next((p for p in gemini if _is_weekly_pool(p)), None)
+    # Older caches only have daily/weekly, possibly without names.
+    def legacy(slot, weekly):
+        pool = usage_obj.get(slot)
+        if not valid(pool):
+            return None
+        named = pool.get('name') or pool.get('group_name')
+        return pool if not named or (_is_gemini_pool(pool) and _is_weekly_pool(pool) == weekly) else None
+    return legacy('daily', False), legacy('weekly', True)
 
-    vals = [
-        float(p['remaining_pct'])
-        for p in pools
-        if isinstance(p, dict) and isinstance(p.get('remaining_pct'), (int, float))
-    ]
-    if not vals:
-        for k in ('daily', 'weekly'):
-            p = usage_obj.get(k)
-            if isinstance(p, dict) and isinstance(p.get('remaining_pct'), (int, float)):
-                vals.append(float(p['remaining_pct']))
-    if not vals:
-        return None
-    gem_rem = float(gem['remaining_pct']) if isinstance(gem, dict) and isinstance(gem.get('remaining_pct'), (int, float)) else vals[0]
-    return (min(vals), gem_rem)
+def _is_premium_account(item):
+    """Mirror PlanTag: a saved plan label wins over the access detected from reported models."""
+    usage = item.get('usage')
+    pools = usage.get('pools') if isinstance(usage, dict) else None
+    pools = [p for p in pools if isinstance(p, dict)] if isinstance(pools, list) else []
+    models = [str(m).lower() for p in pools if _is_gemini_pool(p) for m in (p.get('models') or [])]
+    detected = any('neon' in m or 'carbon' in m for m in models) or any(
+        'claude' in _pool_text(p, 'group_name') or 'gpt' in _pool_text(p, 'group_name') for p in pools)
+    plan = item.get('plan_label')
+    label = plan.replace('Antigravity ', '').strip().lower() if isinstance(plan, str) else ''
+    if 'ultra' in label or 'pro' in label:
+        return True
+    if 'free' in label or 'plus' in label:
+        return False
+    return detected
 
-def compute_best_switch_candidate(accounts_out, active_key):
-    """Recommend best alternate account when active quota is low or significantly behind."""
-    active_score = None
-    best_key = None
-    best_score = None
+def _weekly_reset_rank(five, weekly, now):
+    """Mirror QuotaHelpers.resetRank: running weekly, unused, used up, unknown; soonest first."""
+    never = float('inf')
+    if weekly is None:
+        return 3, never
+    def future_reset(pool):
+        dt = _parse_iso(pool.get('reset_iso')) if pool.get('reset_iso') else None
+        ts = dt.timestamp() if dt is not None and dt.tzinfo is not None else 0
+        return ts if ts > now else None
+    empty = next((p for p in (weekly, five) if p is not None and p['remaining_pct'] <= 0), None)
+    ts = future_reset(empty if empty is not None else weekly)
+    if ts is not None and empty is not None:
+        return 2, ts
+    if ts is not None and weekly['remaining_pct'] < 100:
+        return 0, ts
+    return 1, never
 
+def compute_best_switch_candidate(accounts_out, active_key, now=None):
+    """Suggest the account to use next: Pro-level first, then the soonest weekly Gemini reset.
+
+    Keep in sync with computeBestSwitchCandidate in menubar-app/Engine.swift.
+    """
+    now = time.time() if now is None else now
+    active = None
+    ranked = []
     for item in accounts_out:
         if not isinstance(item, dict):
             continue
-        k = item.get('key')
-        score = _extract_quota_pair(item.get('usage'))
-        if score is None:
+        five, weekly = _gemini_pools(item.get('usage'))
+        values = [float(p['remaining_pct']) for p in (five, weekly) if p is not None]
+        if not values:
             continue
-        if k == active_key:
-            active_score = score
-        elif best_score is None or score > best_score:
-            best_key = k
-            best_score = score
+        key = item.get('key')
+        remaining = min(values)
+        group, reset = _weekly_reset_rank(five, weekly, now)
+        # Sorts ascending, so False (usable, premium) comes first.
+        rank = (remaining <= 10.0, not _is_premium_account(item), group, reset, -remaining, str(key).lower(), str(key))
+        if key == active_key:
+            active = rank
+        elif remaining > 0:
+            ranked.append((rank, key))
 
-    if not best_key or best_score is None:
+    if not ranked:
         return None
-    if active_score is None:
-        return best_key
-    if active_score[0] < 25.0 and best_score[0] > active_score[0]:
-        return best_key
-    if (best_score[0] - active_score[0]) >= 20.0:
-        return best_key
+    top, top_key = min(ranked, key=lambda entry: entry[0])
+    if active is None:
+        return top_key
+    top_low, top_basic, top_group, top_reset, top_neg = top[:5]
+    low, basic, group, reset, neg = active[:5]
+    if low:
+        return top_key if not top_low or top_neg < neg else None
+    if top_low:
+        return None
+    if top_basic != basic:
+        return top_key if basic else None
+    if top_group == 0 and group == 0 and reset - top_reset >= 3600:
+        return top_key
     return None
 
 @_serialized_account_change

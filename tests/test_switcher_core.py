@@ -478,7 +478,7 @@ class SwitcherCoreTestSuite(unittest.TestCase):
 
         # Best candidate logic
         accounts_out = [
-            {"key": "Acct A Pinned", "usage": {"daily": {"remaining_pct": 12.0}, "weekly": {"remaining_pct": 80.0}}},
+            {"key": "Acct A Pinned", "usage": {"daily": {"remaining_pct": 8.0}, "weekly": {"remaining_pct": 80.0}}},
             {"key": "Acct B", "usage": {"daily": {"remaining_pct": 92.0}, "weekly": {"remaining_pct": 95.0}}},
         ]
         self.assertEqual(sc.compute_best_switch_candidate(accounts_out, "Acct A Pinned"), "Acct B")
@@ -491,6 +491,49 @@ class SwitcherCoreTestSuite(unittest.TestCase):
 
         self.assertTrue(sc.remove_saved_account("Acct B", quiet=True))
         self.assertNotIn("Acct B", sc.load_manifest(migrate=False))
+
+    def test_smart_best_candidate(self):
+        now = 1_800_000_000
+
+        def account(key, weekly, hours, plan="Antigravity Pro", five=100.0, claude=None):
+            reset = datetime.datetime.fromtimestamp(now + hours * 3600, datetime.timezone.utc).isoformat()
+
+            def pool(group, window, remaining):
+                return {"name": f"{group} {window}", "group_name": group, "window_label": window,
+                        "remaining_pct": remaining, "reset_iso": reset}
+            pools = [pool("Gemini Models", "5h limit", five), pool("Gemini Models", "Weekly limit", weekly)]
+            if claude is not None:
+                pools.append(pool("Claude and GPT models", "5h limit", claude))
+            return {"key": key, "plan_label": plan, "usage": {"pools": pools}}
+
+        def best(accounts, active):
+            return sc.compute_best_switch_candidate(accounts, active, now=now)
+
+        low = account("low", 5.0, 50)
+        expiring = account("expiring", 69.0, 20, five=15.0)
+        late = account("late", 90.0, 60)
+        soon = account("soon", 40.0, 20)
+        near = account("near", 40.0, 59.5)
+        basic = account("basic", 95.0, 5, plan="Free")
+        no_claude = account("noClaude", 70.0, 20, plan="", claude=0.0)
+        empty = account("empty", 80.0, 5, five=0.0)
+        unchecked = {"key": "unchecked", "plan_label": "", "usage": None}
+
+        self.assertEqual(best([low, basic, late], "low"), "late")
+        self.assertEqual(best([low, no_claude, basic], "low"), "noClaude")
+        self.assertEqual(best([low, late, soon], "low"), "soon")
+        self.assertEqual(best([late, soon], "late"), "soon")
+        self.assertIsNone(best([late, soon], "soon"))
+        self.assertEqual(best([late, expiring], "late"), "expiring")
+        self.assertIsNone(best([late, expiring], "expiring"))
+        self.assertIsNone(best([late, near], "late"))
+        self.assertEqual(best([basic, late], "basic"), "late")
+        self.assertIsNone(best([basic, late], "late"))
+        self.assertEqual(best([low, basic], "low"), "basic")
+        self.assertEqual(best([basic, late, soon], None), "soon")
+        self.assertEqual(best([low], None), "low")
+        self.assertIsNone(best([low, empty, unchecked], "low"))
+        self.assertIsNone(best([empty], None))
 
     def test_restart_antigravity_graceful_and_fallback(self):
         if not sc.IS_MACOS:

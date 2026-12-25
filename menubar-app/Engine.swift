@@ -9,6 +9,7 @@ import Security
 enum AccountSortMode: String, CaseIterable, Sendable {
     case bestQuota = "best"
     case weeklyRemaining = "weekly"
+    case soonestReset = "reset"
     case activeFirst = "active"
     case alphabetical = "alpha"
 
@@ -16,6 +17,7 @@ enum AccountSortMode: String, CaseIterable, Sendable {
         switch self {
         case .bestQuota: return "Best"
         case .weeklyRemaining: return "Weekly"
+        case .soonestReset: return "Reset"
         case .activeFirst: return "Active"
         case .alphabetical: return "A–Z"
         }
@@ -23,23 +25,34 @@ enum AccountSortMode: String, CaseIterable, Sendable {
 
     var helpText: String {
         switch self {
-        case .bestQuota: return "Sort by lowest remaining quota across all model pools"
+        case .bestQuota: return "Same order as the Best button: Pro first, then the soonest weekly reset with quota left"
         case .weeklyRemaining: return "Sort by remaining weekly (7d) quota"
+        case .soonestReset: return "Use first: soonest weekly (7d) reset with quota left. Used-up accounts go last."
         case .activeFirst: return "Show active account first"
         case .alphabetical: return "Sort alphabetically by account name"
         }
     }
 
     func sort(_ accounts: [AccountItem]) -> [AccountItem] {
-        accounts.sorted { a, b in
+        let now = Date()
+        var resetRanks: [String: QuotaHelpers.ResetRank] = [:]
+        if self == .soonestReset {
+            for account in accounts { resetRanks[account.key] = QuotaHelpers.resetRank(for: account.usage, now: now) }
+        }
+        var switchRanks: [String: NativeQuotaFetcher.SwitchRank] = [:]
+        if self == .bestQuota {
+            for account in accounts { switchRanks[account.key] = NativeQuotaFetcher.SwitchRank(account, now: now) }
+        }
+        return accounts.sorted { a, b in
             if a.pinned != b.pinned { return a.pinned && !b.pinned }
             switch self {
             case .bestQuota:
-                let sa = QuotaHelpers.minRemaining(for: a.usage)
-                let sb = QuotaHelpers.minRemaining(for: b.usage)
-                if sa != sb { return sa > sb }
-                if a.isActive != b.isActive { return a.isActive && !b.isActive }
-                return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
+                switch (switchRanks[a.key], switchRanks[b.key]) {
+                case let (ra?, rb?): return ra.isBetter(than: rb)
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
+                }
             case .weeklyRemaining:
                 let wa = QuotaHelpers.weeklyRemaining(for: a.usage)
                 let wb = QuotaHelpers.weeklyRemaining(for: b.usage)
@@ -52,11 +65,41 @@ enum AccountSortMode: String, CaseIterable, Sendable {
                 if ma != mb { return ma > mb }
                 if a.isActive != b.isActive { return a.isActive && !b.isActive }
                 return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
+            case .soonestReset:
+                if let ra = resetRanks[a.key], let rb = resetRanks[b.key] {
+                    if ra.group != rb.group { return ra.group < rb.group }
+                    if ra.date != rb.date { return ra.date < rb.date }
+                }
+                return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
             case .activeFirst:
                 if a.isActive != b.isActive { return a.isActive && !b.isActive }
                 return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
             case .alphabetical:
                 return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
+            }
+        }
+    }
+}
+
+enum AccountPlanFilter: String, CaseIterable, Sendable {
+    case all, pro, basic
+
+    var title: String {
+        switch self {
+        case .all: return "All"
+        case .pro: return "Pro"
+        case .basic: return "Basic"
+        }
+    }
+
+    /// Keeps the given order. Accounts without a known plan appear only under All.
+    func apply(_ accounts: [AccountItem]) -> [AccountItem] {
+        guard self != .all else { return accounts }
+        return accounts.filter { account in
+            switch PlanTag(planLabel: account.planLabel, usage: account.usage)?.access {
+            case .pro, .ultra: return self == .pro
+            case .basic: return self == .basic
+            case nil: return false
             }
         }
     }
@@ -145,6 +188,14 @@ struct AccountItem: Codable, Identifiable, Sendable {
         self.pinned = pinned
         self.planLabel = planLabel
         self.usage = usage
+    }
+
+    /// The user's own account name when there is one, otherwise the email, then the key.
+    var displayTitle: String {
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty, name.caseInsensitiveCompare(address) != .orderedSame { return name }
+        return address.isEmpty ? key : address
     }
 }
 
@@ -1364,45 +1415,59 @@ enum NativeQuotaFetcher {
         )
     }
 
-    static func computeBestSwitchCandidate(accounts: [AccountItem], activeKey: String?) -> String? {
-        func score(for usage: UsageInfo?) -> (minRem: Double, gemRem: Double)? {
-            guard let usage = usage else { return nil }
-            let gem = QuotaHelpers.gemini5hPool(usage)?.remainingPct
-            let allVals = (usage.pools ?? []).map { $0.remainingPct }
-            let vals = usage.pools != nil ? allVals : [usage.daily?.remainingPct, usage.weekly?.remainingPct].compactMap { $0 }
-            guard let m = vals.min() else { return nil }
-            return (m, gem ?? m)
+    struct SwitchRank {
+        let key: String
+        let remaining: Double
+        let isPremium: Bool
+        let reset: QuotaHelpers.ResetRank
+        /// Low on purpose: an account whose weekly quota expires soon should be used up, not skipped.
+        var isUsable: Bool { remaining > 10 }
+
+        init?(_ account: AccountItem, now: Date) {
+            guard let remaining = NativeQuotaFetcher.geminiRemaining(account.usage) else { return nil }
+            key = account.key
+            self.remaining = remaining
+            let access = PlanTag(planLabel: account.planLabel, usage: account.usage)?.access
+            isPremium = access == .ultra || access == .pro
+            reset = QuotaHelpers.resetRank(for: account.usage, now: now)
         }
 
-        var activeScore: (minRem: Double, gemRem: Double)?
-        var bestKey: String?
-        var bestScore: (minRem: Double, gemRem: Double)?
-
-        for acc in accounts {
-            guard let sc = score(for: acc.usage) else { continue }
-            if acc.key == activeKey {
-                activeScore = sc
-            } else {
-                let isBetter: Bool
-                if let bs = bestScore {
-                    isBetter = (sc.minRem > bs.minRem) || (sc.minRem == bs.minRem && sc.gemRem > bs.gemRem)
-                } else {
-                    isBetter = true
-                }
-                if isBetter {
-                    bestKey = acc.key
-                    bestScore = sc
-                }
-            }
+        func isBetter(than other: SwitchRank) -> Bool {
+            if isUsable != other.isUsable { return isUsable }
+            if isPremium != other.isPremium { return isPremium }
+            if reset.group != other.reset.group { return reset.group < other.reset.group }
+            if reset.date != other.reset.date { return reset.date < other.reset.date }
+            if remaining != other.remaining { return remaining > other.remaining }
+            return (key.lowercased(), key) < (other.key.lowercased(), other.key)
         }
-
-        guard let chosenKey = bestKey, let bs = bestScore else { return nil }
-        guard let act = activeScore else { return chosenKey }
-        if act.minRem < 25.0 && bs.minRem > act.minRem { return chosenKey }
-        if (bs.minRem - act.minRem) >= 20.0 { return chosenKey }
-        return nil
     }
 
+    fileprivate static func geminiRemaining(_ usage: UsageInfo?) -> Double? {
+        [QuotaHelpers.gemini5hPool(usage), QuotaHelpers.geminiWeeklyPool(usage)].compactMap { $0?.remainingPct }.min()
+    }
+
+    /// Suggests Pro-level accounts first, then the one whose weekly quota expires soonest. A usable active
+    /// account is only left for a clear gain, so the suggestion never points straight back.
+    /// Keep in sync with `compute_best_switch_candidate` in switcher_core.py.
+    static func computeBestSwitchCandidate(accounts: [AccountItem], activeKey: String?, now: Date = Date()) -> String? {
+        let ranks = accounts.compactMap { SwitchRank($0, now: now) }
+        guard let top = ranks.filter({ $0.key != activeKey && $0.remaining > 0 }).min(by: { $0.isBetter(than: $1) }) else { return nil }
+        guard let active = ranks.first(where: { $0.key == activeKey }) else { return top.key }
+        guard active.isUsable else { return top.isUsable || top.remaining > active.remaining ? top.key : nil }
+        guard top.isUsable else { return nil }
+        if top.isPremium != active.isPremium { return top.isPremium ? top.key : nil }
+        guard top.reset.group == 0, active.reset.group == 0 else { return nil }
+        return active.reset.date.timeIntervalSince(top.reset.date) >= 3600 ? top.key : nil
+    }
+
+    /// Short explanation of a suggestion, such as "Pro · 70% · 20h".
+    static func bestReason(for account: AccountItem, now: Date = Date()) -> String {
+        [
+            PlanTag(planLabel: account.planLabel, usage: account.usage)?.text,
+            geminiRemaining(account.usage).map { "\(Int($0.rounded(.down)))%" },
+            QuotaHelpers.formatTimeLeft(isoStr: QuotaHelpers.geminiWeeklyPool(account.usage)?.resetIso, now: now)
+        ].compactMap { $0 }.joined(separator: " · ")
+    }
 
     // Only a just-completed CLI quota check may trigger a model request.
     static func timerCanStart(_ usage: UsageInfo, previous: UsageInfo? = nil, now: Date = Date()) -> Bool {
@@ -2456,7 +2521,68 @@ enum AppIconRenderer {
 
 // MARK: - Helper Utilities
 
+/// `.ultra` only comes from a label the user set: the CLI reports the same models for Pro and Ultra.
+enum ModelAccess: Equatable {
+    case ultra, pro, basic
+}
+
+/// The colored tag on an account. A plan label set by the user wins over the detected one.
+struct PlanTag: Equatable {
+    let text: String
+    let access: ModelAccess
+    let detail: String
+
+    /// Stored plan labels offered in the UI. An empty label means automatic detection.
+    static let choices = ["", "Antigravity Pro", "Antigravity Ultra", "Free"]
+
+    static func shortName(_ planLabel: String) -> String {
+        planLabel.replacingOccurrences(of: "Antigravity ", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func choiceTitle(_ planLabel: String, usage: UsageInfo?) -> String {
+        guard planLabel.isEmpty else { return shortName(planLabel) }
+        return PlanTag(planLabel: "", usage: usage).map { "Auto (\($0.text))" } ?? "Auto"
+    }
+
+    init?(planLabel: String, usage: UsageInfo?) {
+        let detected = QuotaHelpers.modelAccess(usage)
+        let label = Self.shortName(planLabel)
+        if !label.isEmpty {
+            let lower = label.lowercased()
+            text = label
+            if lower.contains("ultra") {
+                access = .ultra
+            } else if lower.contains("pro") {
+                access = .pro
+            } else if lower.contains("free") || lower.contains("plus") {
+                access = .basic
+            } else {
+                access = detected ?? .basic
+            }
+            detail = "Plan set manually"
+            return
+        }
+        guard let detected else { return nil }
+        access = detected
+        switch detected {
+        case .ultra, .pro:
+            text = "Pro"
+            detail = "Pro-level models available, such as Neon"
+        case .basic:
+            text = "Basic"
+            detail = "Helium and Hydrogen only"
+        }
+    }
+}
+
 enum QuotaHelpers {
+    /// Tallest account list that still leaves room for the headers, banners, quick actions and footer.
+    static func listMaxHeight(screenHeight: CGFloat?) -> CGFloat {
+        guard let screenHeight else { return 460 }
+        return min(max(screenHeight - 260, 300), 760)
+    }
+
     private static func isArgonPool(_ p: QuotaPool) -> Bool {
         let g = (p.groupName ?? p.name).lowercased()
         return g.contains("argon")
@@ -2480,6 +2606,19 @@ enum QuotaHelpers {
     private static func isWeeklyWindow(_ p: QuotaPool) -> Bool {
         let w = (p.windowLabel ?? p.name).lowercased()
         return w.contains("weekly") || w.contains("7d")
+    }
+
+    /// Infers model access from the groups the official CLI already reported. Google limits Neon, Carbon,
+    /// and third-party models to Pro-level access. The CLI's JSON has no documented plan field, so an
+    /// unrecognized model list yields nil instead of a guess.
+    static func modelAccess(_ usage: UsageInfo?) -> ModelAccess? {
+        guard let pools = usage?.pools else { return nil }
+        let models = pools.filter(isGeminiGroup).flatMap { $0.models ?? [] }.map { $0.lowercased() }
+        func offers(_ names: String...) -> Bool {
+            models.contains { model in names.contains { model.contains($0) } }
+        }
+        if offers("neon", "carbon") || pools.contains(where: isClaudeGroup) { return .pro }
+        return offers("helium", "hydrogen") ? .basic : nil
     }
 
     static func gemini5hPool(_ usage: UsageInfo?, requireReportedWindow: Bool = false) -> QuotaPool? {
@@ -2579,6 +2718,9 @@ enum QuotaHelpers {
         guard let pool = pool else {
             return isSyncing ? "Syncing..." : "Unavailable"
         }
+        if let left = formatTimeLeft(isoStr: pool.resetIso) {
+            return left
+        }
         if let short = pool.resetShort, !short.isEmpty {
             return short
         }
@@ -2588,20 +2730,63 @@ enum QuotaHelpers {
         return "Ready"
     }
 
-    static func formatLiveCountdown(isoStr: String?) -> String? {
-        guard let isoStr = isoStr, !isoStr.isEmpty,
-              let dt = NativeQuotaFetcher.parseISODate(isoStr) else {
-            return nil
+    /// Compact time until a reset: "48m", "23h 48m", "51h", then "4d 14h" from three days up.
+    static func formatTimeLeft(isoStr: String?, now: Date = Date()) -> String? {
+        guard let isoStr, !isoStr.isEmpty, let date = NativeQuotaFetcher.parseISODate(isoStr) else { return nil }
+        let seconds = date.timeIntervalSince(now)
+        if seconds <= 0 { return "Ready" }
+        let minutes = max(1, Int(seconds / 60))
+        let hours = minutes / 60
+        if hours == 0 { return "\(minutes)m" }
+        if hours < 24 { return "\(hours)h \(minutes % 60)m" }
+        if hours < 72 { return "\(hours)h" }
+        return "\(hours / 24)d \(hours % 24)h"
+    }
+
+    struct ResetRank {
+        let group: Int
+        let date: Date
+    }
+
+    /// Orders accounts by which one to use first: running weekly timers by soonest reset, then unused
+    /// accounts (their reset time is only a moving estimate), then used-up ones, then unknown.
+    static func resetRank(for usage: UsageInfo?, now: Date) -> ResetRank {
+        guard let weekly = geminiWeeklyPool(usage) else { return ResetRank(group: 3, date: .distantFuture) }
+        func futureReset(_ pool: QuotaPool) -> Date? {
+            pool.resetIso.flatMap(NativeQuotaFetcher.parseISODate).flatMap { $0 > now ? $0 : nil }
         }
-        let diff = Int(dt.timeIntervalSinceNow)
-        if diff <= 0 { return "Ready" }
-        let d = diff / 86400
-        let h = (diff % 86400) / 3600
-        let m = (diff % 3600) / 60
-        let s = diff % 60
-        if d > 0 { return "\(d)d \(h)h \(m)m" }
-        if h > 0 { return "\(h)h \(m)m \(s)s" }
-        return "\(m)m \(s)s"
+        let empty = weekly.remainingPct <= 0 ? weekly : gemini5hPool(usage).flatMap { $0.remainingPct <= 0 ? $0 : nil }
+        if let empty, let date = futureReset(empty) { return ResetRank(group: 2, date: date) }
+        if empty == nil, weekly.remainingPct < 100, let date = futureReset(weekly) { return ResetRank(group: 0, date: date) }
+        return ResetRank(group: 1, date: .distantFuture)
+    }
+
+    /// Accounts whose weekly Gemini quota resets within 24 hours with at least half unused, soonest first.
+    /// Exactly 100% is an unused window whose reset is only a moving estimate. `alerted` maps account keys
+    /// to the reset already announced; the CLI's estimates jitter, so a reset within 6 hours is the same one.
+    static func expiringWeekly(accounts: [AccountItem], alerted: [String: Double], now: Date) -> [(account: AccountItem, reset: Date)] {
+        accounts.compactMap { account -> (account: AccountItem, reset: Date)? in
+            guard let checkedAt = account.usage?.checkedAt,
+                  now.timeIntervalSince1970 - Double(checkedAt) <= 30 * 60,
+                  let weekly = geminiWeeklyPool(account.usage),
+                  weekly.remainingPct >= 50, weekly.remainingPct < 100,
+                  let reset = weekly.resetIso.flatMap(NativeQuotaFetcher.parseISODate),
+                  reset > now, reset.timeIntervalSince(now) <= 24 * 3600 else { return nil }
+            if let previous = alerted[account.key], abs(reset.timeIntervalSince1970 - previous) <= 6 * 3600 { return nil }
+            return (account, reset)
+        }
+        .sorted { $0.reset < $1.reset }
+    }
+
+    static func expiringWeeklyText(_ accounts: [AccountItem], now: Date) -> String {
+        var lines = accounts.prefix(3).map { account -> String in
+            let weekly = geminiWeeklyPool(account.usage)
+            let percent = Int((weekly?.remainingPct ?? 0).rounded(.down))
+            let left = formatTimeLeft(isoStr: weekly?.resetIso, now: now) ?? "under 24h"
+            return "\(account.label) still has \(percent)% weekly quota and resets in \(left)."
+        }
+        if accounts.count > 3 { lines.append("and \(accounts.count - 3) more") }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -2641,6 +2826,143 @@ enum DashboardBridge {
 // MARK: - Self-Test Runner (Headless & Isolated)
 
 enum NativeSelfTest {
+    // MARK: SmartBest
+    private static func checkSmartBest() -> Bool {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func account(_ key: String, five: Double = 100, weekly: Double, hours: Double, plan: String = "Antigravity Pro", claude: Double? = nil) -> AccountItem {
+            func pool(_ group: String, _ window: String, _ remaining: Double) -> QuotaPool {
+                let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(hours * 3600))
+                return QuotaPool(name: "\(group) \(window)", groupName: group, windowLabel: window, usedPct: 100 - remaining, remainingPct: remaining, resetsIn: nil, resetTime: nil, resetShort: nil, resetSecs: nil, resetIso: reset, models: nil)
+            }
+            var pools = [pool("Gemini Models", "5h limit", five), pool("Gemini Models", "Weekly limit", weekly)]
+            if let claude { pools.append(pool("Claude and GPT models", "5h limit", claude)) }
+            let usage = UsageInfo(email: nil, tier: "", daily: nil, weekly: nil, pools: pools)
+            return AccountItem(key: key, label: key, email: "", savedAt: "", storage: "keychain", isActive: false, planLabel: plan, usage: usage)
+        }
+        func best(_ accounts: [AccountItem], _ active: String?) -> String? {
+            NativeQuotaFetcher.computeBestSwitchCandidate(accounts: accounts, activeKey: active, now: now)
+        }
+        let low = account("low", weekly: 5, hours: 50)
+        let expiring = account("expiring", five: 15, weekly: 69, hours: 20)
+        let late = account("late", weekly: 90, hours: 60)
+        let soon = account("soon", weekly: 40, hours: 20)
+        let near = account("near", weekly: 40, hours: 59.5)
+        let basic = account("basic", weekly: 95, hours: 5, plan: "Free")
+        let noClaude = account("noClaude", weekly: 70, hours: 20.5, plan: "", claude: 0)
+        let empty = account("empty", five: 0, weekly: 80, hours: 5)
+        let unchecked = AccountItem(key: "unchecked", label: "unchecked", email: "", savedAt: "", storage: "keychain", isActive: false)
+        let checks = [
+            check(best([low, basic, late], "low") == "late", "Pro is suggested over a fuller Basic account"),
+            check(best([low, noClaude, basic], "low") == "noClaude", "an empty Claude pool is ignored"),
+            check(best([low, late, soon], "low") == "soon", "soonest weekly reset wins"),
+            check(best([late, soon], "late") == "soon" && best([late, soon], "soon") == nil, "a sooner reset is suggested once, without going back"),
+            check(best([late, expiring], "late") == "expiring" && best([late, expiring], "expiring") == nil, "a soon-expiring account with 15% of its 5h window left comes first"),
+            check(best([late, near], "late") == nil, "resets within an hour of each other are not worth a switch"),
+            check(best([basic, late], "basic") == "late" && best([basic, late], "late") == nil, "Basic moves to Pro, and a usable Pro stays"),
+            check(best([low, basic], "low") == "basic", "Basic is the fallback when Pro runs low"),
+            check(best([basic, late, soon], nil) == "soon" && best([low], nil) == "low", "no active account returns the top candidate"),
+            check(best([low, empty, unchecked], "low") == nil && best([empty], nil) == nil, "empty and unchecked accounts are never suggested"),
+            check(NativeQuotaFetcher.bestReason(for: noClaude, now: now) == "Pro · 70% · 20h 30m", "reason lists plan, remaining quota and reset"),
+            check(NativeQuotaFetcher.bestReason(for: unchecked, now: now).isEmpty, "missing reason parts are skipped")
+        ]
+        let farther = account("late", weekly: 90, hours: Date().timeIntervalSince(now) / 3600 + 60)
+        let sooner = account("soon", weekly: 40, hours: Date().timeIntervalSince(now) / 3600 + 20)
+        let bestOrder = AccountSortMode.bestQuota.sort([unchecked, empty, basic, farther, sooner]).map(\.key)
+        guard check(bestOrder == ["soon", "late", "basic", "empty", "unchecked"], "Best sorting matches the Best button (got \(bestOrder))") else { return false }
+        guard checks.allSatisfy({ $0 }) else { return false }
+        print("PASS: Smart Best suggestion")
+        return true
+    }
+
+    // MARK: PlanFilter
+    private static func checkPlanFilter() -> Bool {
+        func account(_ key: String, plan: String = "", models: [String]? = nil) -> AccountItem {
+            let pool = QuotaPool(name: "Gemini Models", groupName: "Gemini Models", windowLabel: "5h limit", usedPct: 0, remainingPct: 100, resetsIn: nil, resetTime: nil, resetShort: nil, resetSecs: nil, resetIso: nil, models: models)
+            let usage = models == nil ? nil : UsageInfo(email: nil, tier: "", daily: nil, weekly: nil, pools: [pool])
+            return AccountItem(key: key, label: key, email: "", savedAt: "", storage: "", isActive: false, planLabel: plan, usage: usage)
+        }
+        let pro = ["Gemini Neon", "Gemini Helium"]
+        let basic = ["Gemini Helium"]
+        let accounts = [
+            account("z-ultra", plan: "Antigravity Ultra", models: basic),
+            account("untagged"),
+            account("m-basic", models: basic),
+            account("y-pro", models: pro),
+            account("b-free", plan: "Free", models: pro),
+            account("a-pro", plan: "Antigravity Pro")
+        ]
+        func keys(_ filter: AccountPlanFilter) -> [String] { filter.apply(accounts).map(\.key) }
+        let results = [
+            check(keys(.all) == accounts.map(\.key), "All keeps every account in order (got \(keys(.all)))"),
+            check(keys(.pro) == ["z-ultra", "y-pro", "a-pro"], "Pro includes Ultra and manual labels, in order (got \(keys(.pro)))"),
+            check(keys(.basic) == ["m-basic", "b-free"], "Basic includes manual Free, in order (got \(keys(.basic)))"),
+            check(AccountPlanFilter.basic.apply([account("untagged")]).isEmpty, "a filter can hide every account")
+        ]
+        guard results.allSatisfy({ $0 }) else { return false }
+        print("PASS: Plan filter")
+        return true
+    }
+
+    // MARK: ExpiringQuota
+    private static func checkExpiringQuota() -> Bool {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func account(_ key: String, _ remaining: Double, hours: Double, checkedMinutesAgo: Int = 1) -> AccountItem {
+            let iso = ISO8601DateFormatter().string(from: now.addingTimeInterval(hours * 3600))
+            let pool = QuotaPool(name: "Weekly limit", groupName: "Gemini Models", windowLabel: "Weekly limit", usedPct: 100 - remaining, remainingPct: remaining, resetsIn: nil, resetTime: nil, resetShort: nil, resetSecs: nil, resetIso: iso, models: nil)
+            let usage = UsageInfo(email: nil, tier: "", daily: nil, weekly: nil, pools: [pool], checkedAt: Int(now.timeIntervalSince1970) - checkedMinutesAgo * 60)
+            return AccountItem(key: key, label: key, email: key, savedAt: "", storage: "keychain", isActive: false, usage: usage)
+        }
+        func found(_ accounts: [AccountItem], alerted: [String: Double] = [:]) -> [String] {
+            QuotaHelpers.expiringWeekly(accounts: accounts, alerted: alerted, now: now).map(\.account.key)
+        }
+        func stamp(hours: Double) -> Double { now.timeIntervalSince1970 + hours * 3600 }
+        let a = account("a", 70.9, hours: 20)
+        let several = [a, account("b", 60, hours: 5), account("c", 99.5, hours: 10), account("d", 50, hours: 24)]
+        let checks = [
+            check(found([a]) == ["a"], "unused weekly quota resetting in 20h qualifies"),
+            check(found([account("a", 70, hours: 25)]).isEmpty, "reset more than 24h away is too early"),
+            check(found([account("a", 49.9, hours: 20)]).isEmpty, "less than half left is not worth an alert"),
+            check(found([account("a", 100, hours: 20)]).isEmpty, "exactly 100% has no real reset"),
+            check(found([account("a", 70, hours: -1)]).isEmpty, "past reset is ignored"),
+            check(found([account("a", 70, hours: 20, checkedMinutesAgo: 31)]).isEmpty, "stale check is ignored"),
+            check(found([a], alerted: ["a": stamp(hours: 17)]).isEmpty && found([a], alerted: ["a": stamp(hours: 23)]).isEmpty, "reset jitter does not alert again"),
+            check(found([a], alerted: ["a": stamp(hours: 20 - 168)]) == ["a"], "a new weekly window alerts again"),
+            check(found([a], alerted: ["b": stamp(hours: 20)]) == ["a"], "alerts are tracked per account"),
+            check(found(several) == ["b", "c", "a", "d"], "soonest reset first (got \(found(several)))"),
+            check(QuotaHelpers.expiringWeeklyText([a], now: now) == "a still has 70% weekly quota and resets in 20h 0m.", "alert text rounds down"),
+            check(QuotaHelpers.expiringWeeklyText(several, now: now).components(separatedBy: "\n").count == 4
+                  && QuotaHelpers.expiringWeeklyText(several, now: now).hasSuffix("\nand 1 more"), "alert text lists three accounts at most")
+        ]
+        guard checks.allSatisfy({ $0 }) else { return false }
+        print("PASS: Unused weekly quota alerts")
+        return true
+    }
+
+    // MARK: DisplayName
+    private static func checkDisplayName() -> Bool {
+        func title(_ label: String, _ email: String) -> String {
+            AccountItem(key: "key-1", label: label, email: email, savedAt: "", storage: "keychain", isActive: false).displayTitle
+        }
+        guard check(title("  Work ", "me@example.invalid") == "Work", "Custom label should be the trimmed card title"),
+              check(title("Work", "") == "Work", "Custom label should be the title without an email"),
+              check(title("ME@Example.invalid", "me@example.invalid") == "me@example.invalid", "Label equal to the email should show the email"),
+              check(title(" \n ", "me@example.invalid") == "me@example.invalid", "Blank label should show the email"),
+              check(title("", "") == "key-1", "Empty label and email should show the key")
+        else { return false }
+        print("PASS: Account display name")
+        return true
+    }
+
+    // MARK: ListHeight
+    private static func checkListHeight() -> Bool {
+        guard check(QuotaHelpers.listMaxHeight(screenHeight: nil) == 460, "Unknown screen must keep the default list height"),
+              check(QuotaHelpers.listMaxHeight(screenHeight: 800) == 540, "Small laptop list must leave room for the rest of the popover"),
+              check(QuotaHelpers.listMaxHeight(screenHeight: 1400) == 760, "Large display list height must be capped"),
+              check(QuotaHelpers.listMaxHeight(screenHeight: 480) == 300, "Tiny screen list height must keep its floor") else { return false }
+        print("PASS: Account list height follows the screen")
+        return true
+    }
+
     private static func check(_ cond: Bool, _ msg: String) -> Bool {
         if !cond {
             fputs("FAIL: \(msg)\n", stderr)
@@ -3187,6 +3509,69 @@ enum NativeSelfTest {
         guard check(weeklySorted == ["pinnedLow", "fullWeeklyHigh5h", "fullWeeklyLow5h", "highWeeklyZeroClaude", "zeroWeekly", "noQuota"],
                     "weeklyRemaining sorts pinned first, then 7d remaining desc, then 5h tie-breaker, ignoring depleted Claude pool (got \(weeklySorted))") else { return 1 }
         print("PASS: Weekly remaining account sorting")
+
+        // 15. Time left until a reset, and the soonest-reset order
+        let clock = Date(timeIntervalSince1970: 1_800_000_000)
+        func iso(_ minutes: Int, from base: Date) -> String {
+            ISO8601DateFormatter().string(from: base.addingTimeInterval(Double(minutes) * 60))
+        }
+        func timeLeft(_ minutes: Int) -> String? { QuotaHelpers.formatTimeLeft(isoStr: iso(minutes, from: clock), now: clock) }
+        func resetAccount(_ key: String, five: Double = 80, fiveReset: Int = 60, weekly: Double, weeklyReset: Int, pinned: Bool = false) -> AccountItem {
+            func pool(_ window: String, _ remaining: Double, _ minutes: Int) -> QuotaPool {
+                QuotaPool(name: window, groupName: "Gemini Models", windowLabel: window, usedPct: 100 - remaining, remainingPct: remaining, resetsIn: nil, resetTime: nil, resetShort: "Dec 28, 00:07", resetSecs: nil, resetIso: iso(minutes, from: Date()), models: nil)
+            }
+            let usage = UsageInfo(email: nil, tier: "", daily: nil, weekly: nil, pools: [pool("5h limit", five, fiveReset), pool("Weekly limit", weekly, weeklyReset)])
+            return AccountItem(key: key, label: key, email: key, savedAt: "", storage: "keychain", isActive: false, pinned: pinned, usage: usage)
+        }
+        let resetInputs = [
+            AccountItem(key: "unknown", label: "unknown", email: "", savedAt: "", storage: "keychain", isActive: false),
+            resetAccount("empty5h", five: 0, fiveReset: 90, weekly: 50, weeklyReset: 100),
+            resetAccount("emptyWeekly", weekly: 0, weeklyReset: 600),
+            resetAccount("unused", weekly: 100, weeklyReset: 10),
+            resetAccount("late", weekly: 90, weeklyReset: 7000),
+            resetAccount("soon", weekly: 20, weeklyReset: 1400),
+            resetAccount("pinnedLate", weekly: 90, weeklyReset: 9000, pinned: true)
+        ]
+        let resetSorted = AccountSortMode.soonestReset.sort(resetInputs).map(\.key)
+        let badge = QuotaHelpers.formatResetBadge(QuotaHelpers.geminiWeeklyPool(resetInputs[4].usage), isSyncing: false)
+        let resetChecks = [
+            check(timeLeft(48) == "48m" && timeLeft(23 * 60 + 48) == "23h 48m", "minutes and hours left"),
+            check(timeLeft(24 * 60) == "24h" && timeLeft(51 * 60 + 5) == "51h" && timeLeft(72 * 60) == "3d 0h" && timeLeft(110 * 60) == "4d 14h", "long resets stay compact"),
+            check(timeLeft(-5) == "Ready" && QuotaHelpers.formatTimeLeft(isoStr: nil) == nil, "past and missing resets"),
+            check(badge.hasPrefix("4d "), "cards show time left instead of a date (got \(badge))"),
+            check(resetSorted == ["pinnedLate", "soon", "late", "unused", "empty5h", "emptyWeekly", "unknown"], "soonest usable weekly reset first (got \(resetSorted))")
+        ]
+        guard resetChecks.allSatisfy({ $0 }) else { return 1 }
+        print("PASS: Time left and soonest-reset sorting")
+
+        // 16. Plan tags from the model lists the CLI reports
+        func accessUsage(gemini: [String]?, thirdParty: Bool = false) -> UsageInfo {
+            func pool(_ group: String, _ models: [String]?) -> QuotaPool {
+                QuotaPool(name: group, groupName: group, windowLabel: "5h limit", usedPct: 0, remainingPct: 100, resetsIn: nil, resetTime: nil, resetShort: nil, resetSecs: nil, resetIso: nil, models: models)
+            }
+            let pools = [pool("Gemini Models", gemini)] + (thirdParty ? [pool("Claude and GPT models", ["Claude Opus 5.5"])] : [])
+            return UsageInfo(email: nil, tier: "", daily: nil, weekly: nil, pools: pools)
+        }
+        let proUsage = accessUsage(gemini: ["Gemini Neon", "Gemini Carbon", "Gemini Helium", "Gemini Hydrogen"], thirdParty: true)
+        let basicUsage = accessUsage(gemini: ["Gemini Helium", "Gemini Hydrogen"])
+        let tagChecks = [
+            check(PlanTag(planLabel: "", usage: proUsage)?.text == "Pro", "Neon access is tagged Pro"),
+            check(PlanTag(planLabel: "", usage: basicUsage)?.text == "Basic", "Helium-only access is tagged Basic"),
+            check(QuotaHelpers.modelAccess(accessUsage(gemini: ["Gemini Neon"])) == .pro, "Neon alone is Pro access"),
+            check(QuotaHelpers.modelAccess(accessUsage(gemini: nil, thirdParty: true)) == .pro, "third-party models are Pro access"),
+            check(PlanTag(planLabel: "", usage: accessUsage(gemini: nil)) == nil, "missing model list has no tag"),
+            check(PlanTag(planLabel: "", usage: accessUsage(gemini: ["Gemini Future"])) == nil, "unknown models have no tag"),
+            check(PlanTag(planLabel: "", usage: nil) == nil, "unchecked account has no tag"),
+            check(PlanTag(planLabel: "Antigravity Ultra", usage: basicUsage).map { $0.text == "Ultra" && $0.access == .ultra } == true, "manual Ultra label wins"),
+            check(PlanTag(planLabel: "Free", usage: proUsage).map { $0.text == "Free" && $0.access == .basic } == true, "manual Free label wins"),
+            check(PlanTag.choiceTitle("", usage: basicUsage) == "Auto (Basic)" && PlanTag.choiceTitle("", usage: nil) == "Auto", "Auto choice names the detected access"),
+            check(PlanTag.choiceTitle("Antigravity Ultra", usage: proUsage) == "Ultra", "plan choice uses the short name")
+        ]
+        guard tagChecks.allSatisfy({ $0 }) else { return 1 }
+        print("PASS: Account plan tags")
+
+        // 17. Feature checks
+        guard checkSmartBest(), checkPlanFilter(), checkExpiringQuota(), checkDisplayName(), checkListHeight() else { return 1 }
 
         return 0
     }

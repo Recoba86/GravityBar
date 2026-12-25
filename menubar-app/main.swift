@@ -26,6 +26,7 @@ final class SwitcherStore: ObservableObject {
     @Published var selectedIndex: Int = 0
     @Published var isKeyboardNavigating: Bool = false
     @Published var expandedKey: String?
+    @Published var listMaxHeight = QuotaHelpers.listMaxHeight(screenHeight: nil)
     @Published var pendingConfirmKey: String?
 
     @Published var wizardStep: Int = 1
@@ -42,10 +43,12 @@ final class SwitcherStore: ObservableObject {
         didSet { onStatusUpdated?(lastPayload) }
     }
     @AppStorage("accountSortMode") var sortModeRaw: String = AccountSortMode.bestQuota.rawValue
+    @AppStorage("accountPlanFilter") var planFilterRaw: String = AccountPlanFilter.all.rawValue
     @AppStorage("enableGlobalHotkey") var enableGlobalHotkey: Bool = true {
         didSet { onHotkeySettingChanged?(enableGlobalHotkey) }
     }
     @AppStorage("lowQuotaAlertsEnabled") var lowQuotaAlertsEnabled: Bool = true
+    @AppStorage("expiringQuotaAlertsEnabled") var expiringQuotaAlertsEnabled: Bool = true
     @AppStorage("confirmBeforeSwitch") var confirmBeforeSwitch: Bool = false
     @AppStorage("playSounds") var playSounds: Bool = true
     @AppStorage("cliAutoStartGemini5h") var autoStartGemini5h = false {
@@ -90,6 +93,25 @@ final class SwitcherStore: ObservableObject {
 
     var sortedAccounts: [AccountItem] {
         sortMode.sort(accounts)
+    }
+
+    var planFilter: AccountPlanFilter {
+        AccountPlanFilter(rawValue: planFilterRaw) ?? .all
+    }
+
+    /// The accounts shown in the main grid. Manage Accounts lists all of `sortedAccounts`.
+    var visibleAccounts: [AccountItem] {
+        planFilter.apply(sortedAccounts)
+    }
+
+    func setPlanFilter(_ filter: AccountPlanFilter) {
+        planFilterRaw = filter.rawValue
+        selectedIndex = 0
+        isKeyboardNavigating = false
+        pendingConfirmKey = nil
+        if let expandedKey, !visibleAccounts.contains(where: { $0.key == expandedKey }) {
+            self.expandedKey = nil
+        }
     }
 
     private var launchAgentURL: URL {
@@ -216,6 +238,9 @@ final class SwitcherStore: ObservableObject {
         if let payload = lastPayload, let key = payload.activeKey, result.checkedAccounts.contains(key) {
             evaluateLowQuotaNotification(payload)
         }
+        if let payload = lastPayload {
+            evaluateExpiringQuotaNotification(payload)
+        }
     }
 
     private func showQuotaProgress(current: Int, total: Int) {
@@ -263,7 +288,7 @@ final class SwitcherStore: ObservableObject {
     }
 
     private func applyPayload(_ payload: StatusPayload) {
-        let previousOrder = sortedAccounts
+        let previousOrder = visibleAccounts
         let selectedKey = isKeyboardNavigating && previousOrder.indices.contains(selectedIndex)
             ? previousOrder[selectedIndex].key : nil
         lastPayload = payload
@@ -273,13 +298,13 @@ final class SwitcherStore: ObservableObject {
         activeSessionUnsaved = payload.activeSessionUnsaved
         activeEmail = payload.activeEmail
         bestSwitchCandidate = payload.bestSwitchCandidate
-        if let expandedKey, !accounts.contains(where: { $0.key == expandedKey }) {
+        if let expandedKey, !visibleAccounts.contains(where: { $0.key == expandedKey }) {
             self.expandedKey = nil
         }
         if !accounts.isEmpty {
             isLoading = false
         }
-        let updatedOrder = sortedAccounts
+        let updatedOrder = visibleAccounts
         if let selectedKey {
             if let index = updatedOrder.firstIndex(where: { $0.key == selectedKey }) {
                 selectedIndex = index
@@ -316,14 +341,33 @@ final class SwitcherStore: ObservableObject {
         }
     }
 
-    private func sendLocalNotification(title: String, body: String) {
+    /// Runs only after a full quota check, for every account, and alerts once per weekly window.
+    private func evaluateExpiringQuotaNotification(_ payload: StatusPayload) {
+        guard expiringQuotaAlertsEnabled, Bundle.main.bundleIdentifier != nil else { return }
+        let storageKey = "expiringQuotaAlerted"
+        let now = Date()
+        var alerted = UserDefaults.standard.dictionary(forKey: storageKey) as? [String: Double] ?? [:]
+        let expiring = QuotaHelpers.expiringWeekly(accounts: payload.accounts, alerted: alerted, now: now)
+        guard !expiring.isEmpty else { return }
+
+        alerted = alerted.filter { $0.value >= now.timeIntervalSince1970 - 7 * 24 * 3600 }
+        for item in expiring { alerted[item.account.key] = item.reset.timeIntervalSince1970 }
+        UserDefaults.standard.set(alerted, forKey: storageKey)
+        sendLocalNotification(
+            title: "GravityBar · Weekly quota resets soon",
+            body: QuotaHelpers.expiringWeeklyText(expiring.map(\.account), now: now),
+            idPrefix: "ag_expiring_quota"
+        )
+    }
+
+    private func sendLocalNotification(title: String, body: String, idPrefix: String = "ag_low_quota") {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
             content.sound = .default
-            let req = UNNotificationRequest(identifier: "ag_low_quota_\(UUID().uuidString)", content: content, trigger: nil)
+            let req = UNNotificationRequest(identifier: "\(idPrefix)_\(UUID().uuidString)", content: content, trigger: nil)
             UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
         }
     }
@@ -337,6 +381,8 @@ final class SwitcherStore: ObservableObject {
             return
         }
         if confirmBeforeSwitch && !forceConfirmed {
+            // The confirmation is drawn on the account's card, so a filter must not hide it.
+            if !visibleAccounts.contains(where: { $0.key == key }) { setPlanFilter(.all) }
             pendingConfirmKey = (pendingConfirmKey == key) ? nil : key
             return
         }
@@ -457,7 +503,7 @@ final class SwitcherStore: ObservableObject {
             store.setPlanLabel(key: key, planLabel: plan)
         }.value
         if res.0 {
-            showToast(plan.isEmpty ? "Plan set to Auto" : "Plan: \(plan)")
+            showToast(plan.isEmpty ? "Plan set to Auto" : "Plan set to \(PlanTag.shortName(plan))")
             await fetchStatus()
         } else {
             errorMessage = res.1
@@ -862,7 +908,7 @@ enum FieldEditorShortcut: Equatable {
 // MARK: - Unified AppDelegate (Single-Instance Menu Bar Popover + Optional Window Mode)
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private static let activateNotification = Notification.Name("com.m4tinbeigi.gravitybar.activate")
 
     private let store = SwitcherStore()
@@ -1044,6 +1090,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.backgroundColor = .clear
         win.isReleasedWhenClosed = false
         win.contentView = visualEffect
+        win.delegate = self
+        updateListMaxHeight(for: win)
         win.center()
         win.makeKeyAndOrderFront(nil)
         activateApp()
@@ -1064,6 +1112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activateApp()
         if !pop.isShown {
             store.expandedKey = nil
+            updateListMaxHeight(for: button.window)
             pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
         pop.contentViewController?.view.window?.makeKey()
@@ -1071,6 +1120,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await store.loadInitial()
             await store.refreshIfDue()
         }
+    }
+
+    private func updateListMaxHeight(for window: NSWindow?) {
+        let screen = window?.screen ?? NSScreen.main
+        store.listMaxHeight = QuotaHelpers.listMaxHeight(screenHeight: screen?.visibleFrame.height)
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        updateListMaxHeight(for: notification.object as? NSWindow)
+    }
+
+    /// The window grows downward when a card is expanded; keep its bottom edge on the screen.
+    func windowDidResize(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, let visible = win.screen?.visibleFrame,
+              win.frame.minY < visible.minY else { return }
+        let y = min(visible.minY, visible.maxY - win.frame.height)
+        win.setFrameOrigin(NSPoint(x: win.frame.minX, y: y))
     }
 
     private func closePopover() {
@@ -1142,7 +1208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         guard store.screen == .accounts else { return false }
-        let sorted = store.sortedAccounts
+        let sorted = store.visibleAccounts
         guard !sorted.isEmpty else { return false }
 
         if let index = AccountGrid.destination(from: store.selectedIndex, count: sorted.count, keyCode: event.keyCode) {
@@ -1155,7 +1221,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case 36, 76: // Return / Enter
             if store.isKeyboardNavigating && store.selectedIndex < sorted.count {
                 let targetKey = sorted[store.selectedIndex].key
-                Task { await store.switchTo(targetKey) }
+                let confirmed = store.pendingConfirmKey == targetKey
+                Task { await store.switchTo(targetKey, forceConfirmed: confirmed) }
                 return true
             }
             return false
@@ -1165,7 +1232,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                let digit = Int(chars),
                digit >= 1 && digit <= 9 && digit <= sorted.count {
                 let targetKey = sorted[digit - 1].key
-                Task { await store.switchTo(targetKey) }
+                let confirmed = store.pendingConfirmKey == targetKey
+                Task { await store.switchTo(targetKey, forceConfirmed: confirmed) }
                 return true
             }
             return false

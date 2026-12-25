@@ -158,8 +158,8 @@ struct AccountsMainView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let sorted = store.sortedAccounts
-        let isAlreadySaved = !(store.activeEmail ?? "").isEmpty && sorted.contains(where: {
+        let sorted = store.visibleAccounts
+        let isAlreadySaved = !(store.activeEmail ?? "").isEmpty && store.accounts.contains(where: {
             $0.email.caseInsensitiveCompare(store.activeEmail ?? "") == .orderedSame
                 || $0.key.caseInsensitiveCompare(store.activeEmail ?? "") == .orderedSame
         })
@@ -170,11 +170,9 @@ struct AccountsMainView: View {
                     .padding(.top, 10)
             }
 
-            if sorted.count > 1 {
+            if store.accounts.count > 1 {
                 HStack(spacing: 6) {
-                    Text("Accounts (\(sorted.count))")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.secondary)
+                    PlanFilterMenu(store: store)
 
                     Spacer()
 
@@ -208,9 +206,19 @@ struct AccountsMainView: View {
                 .padding(.bottom, 2)
             }
 
-            if sorted.isEmpty {
+            if store.accounts.isEmpty {
                 EmptyAccountsView(store: store)
                     .padding(16)
+            } else if sorted.isEmpty {
+                HStack(spacing: 8) {
+                    Text("No \(store.planFilter.title) accounts")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                    Button("Show All") { store.setPlanFilter(.all) }
+                        .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(16)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -221,7 +229,7 @@ struct AccountsMainView: View {
                                     ForEach(row.indices, id: \.self) { index in
                                         accountCard(row[index], index: index)
                                     }
-                                    if row.count == 1 && sorted.count > 1 {
+                                    if row.count == 1 && store.accounts.count > 1 {
                                         Color.clear.frame(height: 0)
                                     }
                                 }
@@ -229,9 +237,12 @@ struct AccountsMainView: View {
                                 // The model table needs the full width of the popover.
                                 ForEach(row) { account in
                                     if store.expandedKey == account.key {
-                                        ExpandedBreakdownView(account: account, quotaError: store.quotaErrors[account.key]) {
-                                            store.toggleExpanded(account.key)
-                                        }
+                                        ExpandedBreakdownView(
+                                            account: account,
+                                            quotaError: store.quotaErrors[account.key],
+                                            onSetPlan: { plan in Task { await store.setPlanLabel(account.key, plan: plan) } },
+                                            onClose: { store.toggleExpanded(account.key) }
+                                        )
                                         .id(account.key)
                                     }
                                 }
@@ -239,7 +250,7 @@ struct AccountsMainView: View {
                         }
                         .padding(8)
                     }
-                    .frame(maxHeight: 460)
+                    .frame(maxHeight: store.listMaxHeight)
                     .onChange(of: store.expandedKey) { key in
                         if let key { proxy.scrollTo(key) }
                     }
@@ -256,6 +267,10 @@ struct AccountsMainView: View {
             // Quick actions
             HStack(spacing: 6) {
                 if let bestKey = store.bestSwitchCandidate {
+                    let best = store.accounts.first { $0.key == bestKey }
+                    let reason = best.map { NativeQuotaFetcher.bestReason(for: $0) } ?? ""
+                    let bestHelp = "Switch to \(best?.displayTitle ?? bestKey)" + (reason.isEmpty ? "" : " (\(reason))")
+                        + ". Pro accounts come first, then the soonest weekly Gemini reset."
                     Button {
                         Task { await store.switchTo(bestKey) }
                     } label: {
@@ -274,7 +289,19 @@ struct AccountsMainView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(store.switchingKey != nil)
-                    .help("Switch to \(bestKey) (highest remaining quota)")
+                    .help(bestHelp)
+                    .accessibilityLabel(bestHelp)
+
+                    if !reason.isEmpty {
+                        Text(reason)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(-1)
+                            .help(bestHelp)
+                            .accessibilityHidden(true)
+                    }
                 }
 
                 Spacer(minLength: 4)
@@ -358,6 +385,55 @@ struct AccountsMainView: View {
     }
 }
 
+struct PlanFilterMenu: View {
+    @ObservedObject var store: SwitcherStore
+
+    var body: some View {
+        let current = store.planFilter
+        let isActive = current != .all
+        Menu {
+            ForEach(AccountPlanFilter.allCases, id: \.self) { filter in
+                Button {
+                    store.setPlanFilter(filter)
+                } label: {
+                    if filter == current {
+                        Label(title(filter), systemImage: "checkmark")
+                    } else {
+                        Text(title(filter))
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(title(current))
+                    .font(.system(size: 11, weight: .semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundColor(isActive ? .accentColor : .secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isActive ? Color.accentColor.opacity(0.14) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .controlSize(.small)
+        .fixedSize()
+        .help("Filter accounts by plan")
+        .accessibilityLabel("Filter accounts by plan")
+        .accessibilityValue(title(current))
+    }
+
+    private func title(_ filter: AccountPlanFilter) -> String {
+        "\(filter.title) (\(filter.apply(store.accounts).count))"
+    }
+}
+
 struct UnsavedSessionBanner: View {
     @ObservedObject var store: SwitcherStore
     @StateObject private var local = BannerSavingState()
@@ -414,12 +490,40 @@ struct UnsavedSessionBanner: View {
 }
 
 private extension AccountItem {
-    var displayTitle: String { email.isEmpty ? label : email }
-
     var displaySubtitle: String {
-        let tier = planLabel.isEmpty ? usage?.tier ?? "" : planLabel
-        return [label == displayTitle ? "" : label, tier]
+        let plan = planTag.map { "\($0.text): \($0.detail)" } ?? ""
+        return [displayTitle.caseInsensitiveCompare(email) == .orderedSame ? "" : email, plan]
             .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    var planTag: PlanTag? { PlanTag(planLabel: planLabel, usage: usage) }
+}
+
+struct PlanTagView: View {
+    let tag: PlanTag
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isUltra: Bool { tag.access == .ultra }
+    private var color: Color {
+        switch tag.access {
+        case .ultra: return .indigo
+        case .pro: return .purple
+        case .basic: return .teal
+        }
+    }
+
+    var body: some View {
+        Text(tag.text.count > 10 ? tag.text.prefix(9) + "…" : tag.text)
+            .font(.system(size: 9.5, weight: .bold))
+            .foregroundColor(isUltra ? .white : .primary)
+            .lineLimit(1)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(color.opacity(isUltra ? 1 : colorScheme == .dark ? 0.42 : 0.24)))
+            .overlay(Capsule().strokeBorder(color.opacity(0.7), lineWidth: 0.75))
+            .fixedSize()
+            .help(tag.detail)
+            .accessibilityLabel("\(tag.text) plan. \(tag.detail)")
     }
 }
 
@@ -477,7 +581,11 @@ struct AccountCardView: View {
                 Text(account.displayTitle)
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
-                    .truncationMode(.middle)
+                    .truncationMode(.tail)
+                if let tag = account.planTag {
+                    Spacer(minLength: 0)
+                    PlanTagView(tag: tag)
+                }
             }
             .frame(height: 18)
             .padding(.trailing, 23)
@@ -565,6 +673,7 @@ struct AccountCardView: View {
 struct ExpandedBreakdownView: View {
     let account: AccountItem
     let quotaError: String?
+    let onSetPlan: (String) -> Void
     let onClose: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
@@ -623,12 +732,34 @@ struct ExpandedBreakdownView: View {
                         Text(account.displaySubtitle)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(account.displaySubtitle)
                     }
                     Label(checkedText, systemImage: "clock")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Menu(PlanTag.choiceTitle(account.planLabel, usage: account.usage)) {
+                    ForEach(PlanTag.choices, id: \.self) { choice in
+                        Button {
+                            onSetPlan(choice)
+                        } label: {
+                            let title = PlanTag.choiceTitle(choice, usage: account.usage)
+                            if account.planLabel == choice {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .help("Set this account's plan. Ultra can't be detected automatically.")
+                .accessibilityLabel("Plan for \(account.displayTitle)")
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -638,9 +769,12 @@ struct ExpandedBreakdownView: View {
                 .accessibilityLabel("Close quota details")
             }
             if let quotaError {
-                Text(quotaError)
+                Label {
+                    Text(quotaError).foregroundColor(.primary)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                }
                     .font(.system(size: 11))
-                    .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
             TimelineView(.periodic(from: .now, by: 1.0)) { _ in
@@ -684,22 +818,19 @@ struct ExpandedBreakdownView: View {
 
                                 Text("\(QuotaHelpers.remainingText(pool.remainingPct, compact: false)) left")
                                     .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                                    .foregroundColor(barColor(for: pool.remainingPct))
+                                    .foregroundColor(.primary)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.9)
                                     .frame(width: 68, alignment: .trailing)
 
-                                if let live = QuotaHelpers.formatLiveCountdown(isoStr: pool.resetIso) {
-                                    Text("· \(live)")
-                                        .font(.system(size: 10).monospacedDigit())
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                        .frame(width: 78, alignment: .trailing)
-                                } else {
-                                    Text("")
-                                        .font(.system(size: 10).monospacedDigit())
-                                        .frame(width: 78, alignment: .trailing)
-                                }
+                                let left = QuotaHelpers.formatTimeLeft(isoStr: pool.resetIso)
+                                let exact = pool.resetShort.flatMap { $0.isEmpty ? nil : $0 }
+                                Text([exact, left].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .frame(width: 124, alignment: .trailing)
                             }
                             .frame(height: 14)
                         }
@@ -723,6 +854,7 @@ struct QuotaBarRow: View {
     let title: String
     let pool: QuotaPool?
     let isSyncing: Bool
+    @StateObject private var timeHover = HoverState()
     @Environment(\.colorScheme) private var colorScheme
 
     private var remainingFraction: Double {
@@ -769,14 +901,20 @@ struct QuotaBarRow: View {
                 .foregroundColor(.primary)
                 .frame(width: 33, alignment: .trailing)
 
-            let reset = QuotaHelpers.formatResetBadge(pool, isSyncing: isSyncing)
-            Text(reset)
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.9)
-                .frame(width: 70, alignment: .trailing)
-                .help(pool?.resetTime ?? reset)
+            TimelineView(.everyMinute) { _ in
+                let reset = QuotaHelpers.formatResetBadge(pool, isSyncing: isSyncing)
+                let exact = pool?.resetShort.flatMap { $0.isEmpty ? nil : $0 }
+                // The card's own tooltip covers nested ones, so hovering swaps the text instead.
+                Text(timeHover.isHovered ? exact ?? reset : reset)
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundColor(timeHover.isHovered && exact != nil ? .primary : .secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(width: 70, height: 18, alignment: .trailing)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel(pool == nil ? reset : "Time until reset: \(reset)" + (exact.map { ", at \($0)" } ?? ""))
+            }
+            .onHover { timeHover.isHovered = $0 }
         }
         .frame(height: 14)
     }
@@ -889,8 +1027,6 @@ struct ManageAccountsView: View {
     @StateObject private var local = ManageViewState()
     @Environment(\.colorScheme) private var colorScheme
 
-    private let planChoices = ["", "Antigravity Pro", "Antigravity Ultra", "Free"]
-
     var body: some View {
         VStack(spacing: 0) {
             SubViewHeader(title: "Manage Accounts") {
@@ -929,15 +1065,8 @@ struct ManageAccountsView: View {
                         HStack(spacing: 6) {
                             TextField("Account label or email", text: $local.saveLabelInput)
                                 .textFieldStyle(.roundedBorder)
-                            Button("Save") {
-                                guard !local.isSaving else { return }
-                                local.isSaving = true
-                                Task {
-                                    let ok = await store.saveCurrent(label: local.saveLabelInput)
-                                    local.isSaving = false
-                                    if ok { local.showSaveSheet = false }
-                                }
-                            }
+                                .onSubmit(saveCurrentSession)
+                            Button("Save", action: saveCurrentSession)
                             .buttonStyle(.borderedProminent)
                             .disabled(local.isSaving)
 
@@ -974,6 +1103,24 @@ struct ManageAccountsView: View {
         }
     }
 
+    private func saveCurrentSession() {
+        guard !local.isSaving else { return }
+        local.isSaving = true
+        Task {
+            let ok = await store.saveCurrent(label: local.saveLabelInput)
+            local.isSaving = false
+            if ok { local.showSaveSheet = false }
+        }
+    }
+
+    private func saveRename(_ acc: AccountItem) {
+        Task {
+            if await store.renameAccount(from: acc.key, to: local.renameDraft) {
+                local.renamingKey = nil
+            }
+        }
+    }
+
     @ViewBuilder
     private func manageRow(for acc: AccountItem) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -987,13 +1134,8 @@ struct ManageAccountsView: View {
                         Text(acc.label)
                             .font(.system(size: 12.5, weight: .semibold))
                             .lineLimit(1)
-                        if !acc.planLabel.isEmpty {
-                            Text(acc.planLabel)
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundColor(.secondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(Color.primary.opacity(0.07)))
+                        if let tag = acc.planTag {
+                            PlanTagView(tag: tag)
                         }
                     }
                     if acc.email != acc.label {
@@ -1027,8 +1169,11 @@ struct ManageAccountsView: View {
                         Image(systemName: acc.pinned ? "pin.fill" : "pin")
                             .font(.system(size: 11.5))
                             .foregroundColor(acc.pinned ? .accentColor : .secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel(acc.pinned ? "Unpin \(acc.label)" : "Pin \(acc.label)")
                     .help(acc.pinned ? "Unpin account" : "Pin account to top")
 
                     Button {
@@ -1039,9 +1184,12 @@ struct ManageAccountsView: View {
                         Image(systemName: "tag")
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
-                    .help("Set plan label")
+                    .accessibilityLabel("Set plan for \(acc.label)")
+                    .help("Set plan (Pro, Ultra, Free)")
 
                     Button {
                         local.renamingKey = acc.key
@@ -1051,9 +1199,12 @@ struct ManageAccountsView: View {
                     } label: {
                         Image(systemName: "pencil")
                             .font(.system(size: 12))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
-                    .help("Rename label")
+                    .accessibilityLabel("Rename \(acc.label)")
+                    .help("Rename (shown on the card)")
 
                     Button {
                         local.confirmingDeleteKey = acc.key
@@ -1063,8 +1214,11 @@ struct ManageAccountsView: View {
                         Image(systemName: "trash")
                             .font(.system(size: 12))
                             .foregroundColor(.red.opacity(0.85))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Remove \(acc.label)")
                     .help("Remove account")
                 }
             }
@@ -1074,15 +1228,22 @@ struct ManageAccountsView: View {
                     Text("Plan:")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
-                    ForEach(planChoices, id: \.self) { choice in
-                        let title = choice.isEmpty ? "Auto" : choice.replacingOccurrences(of: "Antigravity ", with: "")
+                    ForEach(PlanTag.choices, id: \.self) { choice in
+                        let title = PlanTag.choiceTitle(choice, usage: acc.usage)
                         let selected = acc.planLabel == choice
-                        Button(title) {
+                        Button {
                             Task {
                                 await store.setPlanLabel(acc.key, plan: choice)
                                 local.editingPlanKey = nil
                             }
+                        } label: {
+                            if selected {
+                                Label(title, systemImage: "checkmark").labelStyle(.titleAndIcon)
+                            } else {
+                                Text(title)
+                            }
                         }
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                         .buttonStyle(.bordered)
                         .tint(selected ? .accentColor : nil)
                         .controlSize(.mini)
@@ -1094,13 +1255,8 @@ struct ManageAccountsView: View {
                 HStack(spacing: 6) {
                     TextField("New label", text: $local.renameDraft)
                         .textFieldStyle(.roundedBorder)
-                    Button("Save") {
-                        Task {
-                            if await store.renameAccount(from: acc.key, to: local.renameDraft) {
-                                local.renamingKey = nil
-                            }
-                        }
-                    }
+                        .onSubmit { saveRename(acc) }
+                    Button("Save") { saveRename(acc) }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
 
@@ -1382,6 +1538,9 @@ struct SettingsView: View {
                 Toggle("Low-quota alerts (< 15%)", isOn: $store.lowQuotaAlertsEnabled)
                     .font(.system(size: 12.5))
 
+                Toggle("Unused weekly quota alerts (24h before reset)", isOn: $store.expiringQuotaAlertsEnabled)
+                    .font(.system(size: 12.5))
+
                 Toggle("Confirm before switching", isOn: $store.confirmBeforeSwitch)
                     .font(.system(size: 12.5))
 
@@ -1397,9 +1556,9 @@ struct SettingsView: View {
                 Divider().opacity(0.45)
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Toggle("Auto-start 5h Gemini timer", isOn: $store.autoStartGemini5h)
+                    Toggle("Auto-start weekly Gemini timer", isOn: $store.autoStartGemini5h)
                         .font(.system(size: 12.5))
-                    Text("Send a short prompt via the official CLI only when both 5h and weekly Gemini quotas are exactly 100% and the timer is idle. Uses quota. At most once every 5 hours per account.")
+                    Text("Send a short prompt via the official CLI when an account's weekly and 5h Gemini quotas are both exactly 100%, usually once after each weekly reset. Uses a little quota.")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
