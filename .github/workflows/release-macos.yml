@@ -13,12 +13,15 @@ jobs:
   build-and-package:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Run Python & Extension verification
         run: |
           /usr/bin/python3 tests/test_switcher_core.py
           node tests/test_extension.js
+
+      - name: Run Codex account and integration tests
+        run: ./tests/test_codex.sh
 
       - name: Build Apple Silicon (arm64) GravityBar.app
         run: |
@@ -36,7 +39,7 @@ jobs:
           (cd dist && shasum -a 256 GravityBar-macOS-arm64.dmg > SHA256SUMS.txt)
 
       - name: Upload Workflow Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: GravityBar-macOS-arm64
           path: dist/

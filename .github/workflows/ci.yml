@@ -10,13 +10,13 @@ jobs:
   python-and-extension-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
       - name: Syntax checks
         run: |
           python3 -m py_compile switcher_core.py install_extension.py tests/test_switcher_core.py
@@ -31,9 +31,11 @@ jobs:
   macos-native-build:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check Python 3.9 compatibility
         run: /usr/bin/python3 -m py_compile switcher_core.py && /usr/bin/python3 tests/test_switcher_core.py
+      - name: Run Codex account and integration tests
+        run: ./tests/test_codex.sh
       - name: Build Apple Silicon (arm64) macOS app bundle
         run: ./build_app.sh
       - name: Verify Apple Silicon (arm64) binary, signature & native Swift self-tests
