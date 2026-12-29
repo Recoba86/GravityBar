@@ -6,6 +6,7 @@ APP_NAME="GravityBar.app"
 FINAL_APP="$DIR/$APP_NAME"
 SWIFT_SRCS=(
     "$DIR/menubar-app/Engine.swift"
+    "$DIR/menubar-app"/Codex*.swift
     "$DIR/menubar-app/Views.swift"
     "$DIR/menubar-app/main.swift"
 )
@@ -40,6 +41,8 @@ swiftc -O -num-threads "$CPU_CORES" -module-cache-path /tmp/gravitybar_swift_cac
 chmod +x "$OUT_BIN"
 
 cp "$DIR/switcher_core.py" "$APP_DIR/Contents/Resources/switcher_core.py"
+cp "$DIR/menubar-app/Open Codex.command" "$APP_DIR/Contents/Resources/"
+chmod +x "$APP_DIR/Contents/Resources/Open Codex.command"
 cp "$DIR/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
 cp "$DIR/THIRD_PARTY_NOTICES" "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES"
 chmod +x "$APP_DIR/Contents/Resources/switcher_core.py"
@@ -69,9 +72,9 @@ cat << 'PLIST' > "$APP_DIR/Contents/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.4.0</string>
+    <string>2.7.1</string>
     <key>CFBundleVersion</key>
-    <string>11</string>
+    <string>15</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>

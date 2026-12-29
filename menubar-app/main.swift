@@ -21,6 +21,7 @@ final class SwitcherStore: ObservableObject {
     @Published var switchingKey: String?
     @Published var errorMessage: String?
     @Published var toastMessage: String?
+    let codex = CodexModel()
     @Published var screen: ActiveScreen = .accounts
 
     @Published var selectedIndex: Int = 0
@@ -130,6 +131,7 @@ final class SwitcherStore: ObservableObject {
     init(manifestStore: NativeManifestStore = NativeManifestStore(), quotaExecutable: String? = nil) {
         self.manifestStore = manifestStore
         self.quotaExecutable = quotaExecutable
+        codex.onNotice = { [weak self] in self?.showToast($0) }
         launchAtLogin = FileManager.default.fileExists(atPath: launchAgentURL.path)
     }
 
@@ -1000,6 +1002,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        store.codex.shutdown { sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         quotaRefreshTimer?.invalidate()
         unregisterGlobalHotkey()
@@ -1031,7 +1038,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.imagePosition = .imageLeading
             button.action = #selector(togglePopover(_:))
             button.target = self
-            button.toolTip = "GravityBar · Antigravity Account Switcher (⌥⌘A)"
+            button.toolTip = "GravityBar · Antigravity & Codex (⌥⌘A)"
         }
         self.statusItem = item
 
@@ -1060,7 +1067,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApplication.shared.terminate(nil)
         }
         let hosting = NSHostingController(rootView: rootView)
-        hosting.sizingOptions = .preferredContentSize
+        hosting.sizingOptions = [.preferredContentSize, .intrinsicContentSize, .minSize]
 
         let visualEffect = NSVisualEffectView()
         visualEffect.material = .popover
@@ -1114,6 +1121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             store.expandedKey = nil
             updateListMaxHeight(for: button.window)
             pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            if store.screen == .codex { store.codex.scheduleRefresh() }
         }
         pop.contentViewController?.view.window?.makeKey()
         Task {
@@ -1186,7 +1194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Do not hijack typing inside TextFields
         if let firstResp = NSApp.keyWindow?.firstResponder, firstResp is NSTextView {
             if event.keyCode == 53 { // Escape exits subviews or closes
-                if store.screen != .accounts {
+                if store.screen != .accounts && store.screen != .codex {
                     store.stopWizardPolling()
                     store.screen = .accounts
                     return true
@@ -1198,7 +1206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         if event.keyCode == 53 { // Esc
-            if store.screen != .accounts {
+            if store.screen != .accounts && store.screen != .codex {
                 store.stopWizardPolling()
                 store.screen = .accounts
             } else {
@@ -1331,6 +1339,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 
 // MARK: - Entry Point
+
+if CommandLine.arguments.dropFirst().first == "--codex" {
+    CodexProfiles().runCLI(arguments: Array(CommandLine.arguments.dropFirst(2)))
+}
 
 if CommandLine.arguments.contains("--self-test") {
     let result = NativeSelfTest.runAll()

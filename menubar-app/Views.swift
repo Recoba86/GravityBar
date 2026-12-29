@@ -94,7 +94,23 @@ struct RootSwitcherView: View {
                 .padding(.top, 2)
             }
 
-            if let err = store.errorMessage {
+            if store.screen == .accounts || store.screen == .codex {
+                Picker("Service", selection: $store.screen) {
+                    Text("Antigravity").tag(ActiveScreen.accounts)
+                    Text("Codex").tag(ActiveScreen.codex)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 2)
+                .onChange(of: store.screen) { _ in
+                    store.isKeyboardNavigating = false
+                    store.pendingConfirmKey = nil
+                }
+            }
+
+            if store.screen != .codex, let err = store.errorMessage {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.orange)
@@ -122,6 +138,18 @@ struct RootSwitcherView: View {
             switch store.screen {
             case .accounts:
                 AccountsMainView(store: store, onQuit: onQuit)
+            case .codex:
+                CodexView(model: store.codex, listMaxHeight: store.listMaxHeight)
+                    .onAppear { store.codex.scheduleRefresh() }
+                Divider().opacity(0.55)
+                HStack {
+                    Link("Codex CLI setup", destination: URL(string: "https://developers.openai.com/codex/cli/")!)
+                        .font(.system(size: 12))
+                    Spacer()
+                    FooterActionButton(title: "Quit", systemImage: "power", action: onQuit)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
             case .manage:
                 ManageAccountsView(store: store)
             case .addWizard:

@@ -1,6 +1,8 @@
 # GravityBar
 
-GravityBar is a macOS menu bar app for switching Google Antigravity accounts and checking model quotas. It stores saved credentials in macOS Keychain and includes an optional CLI and status bar extension for the standalone Antigravity IDE.
+Switch between Google Antigravity accounts and Codex CLI profiles from the macOS menu bar. Check remaining usage and reset times, or sync your selected Codex profile with T3 Code.
+
+GravityBar stores saved Antigravity credentials in macOS Keychain. Codex CLI manages its own sign-in. The optional GravityBar CLI and IDE extension support Antigravity.
 
 [Download for Mac](https://github.com/Recoba86/GravityBar/releases/latest) · [فارسی](#فارسی)
 
@@ -10,11 +12,40 @@ Requires **Apple Silicon** and **macOS 13 or later**.
 
 1. Download `GravityBar-macOS-arm64.dmg` from [Releases](https://github.com/Recoba86/GravityBar/releases/latest).
 2. Open the disk image and drag GravityBar into Applications. When upgrading, quit GravityBar first and choose **Replace** when prompted.
-3. Open GravityBar, then click its menu bar icon or press `⌥⌘A`. Use **Add New Account** to save an Antigravity session, or **Copy Link** during sign-in to open the login URL in another browser or profile.
+3. Open GravityBar, then click its menu bar icon or press `⌥⌘A`. Choose **Antigravity** or [**Codex**](#codex), then **Add Account**. If you already use Codex CLI, your current login appears in the Codex tab.
+
+To verify the download, save both release files in the same folder and run `shasum -a 256 -c SHA256SUMS.txt` there.
 
 The app is ad-hoc signed. macOS may require confirmation on first launch. [Apple’s instructions](https://support.apple.com/en-us/102445)
 
-## Checking quotas
+## Codex
+
+Install the [official Codex CLI](https://developers.openai.com/codex/cli/) and select **Codex** in GravityBar. Each additional account gets its own Codex home. Signing in or cancelling leaves existing profiles intact. Tested with Codex CLI 0.180.0.
+
+### Add an account
+
+Choose **Add Account** if you already have a profile, then pick a sign-in method.
+
+- **Sign In with Browser** generates a link. Choose **Open Browser** or **Copy Link** to sign in with your own account in another browser profile on this Mac. Leave GravityBar running. The CLI handles the local callback automatically.
+- **Use Another Device** displays a verification address and a one-time code. Open the address on your own device and enter the code on OpenAI’s site. Device sign-in must be enabled for your account and workspace.
+
+### Switch accounts and check usage
+
+- Choose **Switch** on a saved account, then **Open Codex** to start it in Terminal. GravityBar remembers the selection after restart. Running CLI sessions and a plain `codex` command keep their own configuration.
+- Choose **Refresh** to check plans, remaining usage and reset times for all accounts. GravityBar checks two profiles at a time, starting with the selected one. You can switch as soon as a profile is verified. Reopening the menu or tab rechecks successful results after five minutes and failed checks after 30 seconds.
+- Enable **Sync with T3 Code** to apply the current selection and future switches to the local built-in Codex provider. GravityBar updates only its **Config folder** in `~/.t3/userdata/settings.json`. Leave **Account folder** blank so Codex uses the login and config from the same profile. Additional providers retain their own settings. T3 reloads the provider for new sessions. A running thread may keep its old account and history is separate between homes. Turning sync off restores the previous folder. If the provider changed elsewhere or became unavailable, GravityBar warns you. You can turn off sync locally and keep the external settings intact.
+
+To run the selected account in your current directory, use the launcher below. It forwards extra CLI arguments.
+
+```sh
+/Applications/GravityBar.app/Contents/MacOS/GravityBar --codex
+```
+
+Additional profiles live in `~/Library/Application Support/GravityBar/CodexProfiles`. Codex manages authentication, history and settings separately in each home. GravityBar keeps the profile IDs, selection and original home path in its index. Treat the profile folders as private.
+
+Keep sign-in links and codes private. GravityBar never asks you to paste a callback URL or token. **Cancel** ends a pending sign-in. [Codex authentication guide](https://developers.openai.com/codex/auth/)
+
+## Checking Antigravity quotas
 
 Install Google's [Antigravity CLI](https://antigravity.google/docs/cli/tutorial/) and run `agy --version` to verify it. Google's installer places it in `~/.local/bin/agy` by default. GravityBar also checks `~/.gemini/bin/agy` and other common install paths.
 
@@ -40,11 +71,15 @@ cd GravityBar
 ./build_app.sh
 ```
 
+Run `./tests/test_codex.sh` to check the Codex integration with a local fixture. The tests use no live account.
+
 Run `./install.sh` to build and install the app, set up the `gravitybar` CLI, and register the extension in existing Antigravity IDE profiles. The installer and optional GravityBar CLI require Python 3.
 
 ## فارسی
 
-گرویتی‌بار یک برنامهٔ نوار منوی مک برای جابه‌جایی میان حساب‌های گوگل آنتی‌گرویتی و مشاهدهٔ سهمیهٔ مدل‌هاست. اطلاعات ورود حساب‌های ذخیره‌شده در کی‌چین مک نگهداری می‌شود.
+با گرویتی‌بار از نوار منوی مک بین حساب‌های آنتی‌گرویتی و Codex جابه‌جا شوید، سهمیه و زمان بازنشانی آن را ببینید و در صورت تمایل حساب انتخاب‌شدهٔ Codex را با T3 Code همگام کنید.
+
+اطلاعات ورود آنتی‌گرویتی در کی‌چین مک ذخیره می‌شود و مدیریت ورود به Codex بر عهدهٔ ابزار رسمی خودش است.
 
 ### نصب روی مک
 
@@ -52,11 +87,30 @@ Run `./install.sh` to build and install the app, set up the `gravitybar` CLI, an
 
 1. فایل نصب مک را از [صفحهٔ انتشارها](https://github.com/Recoba86/GravityBar/releases/latest) دانلود کنید.
 2. فایل را باز کنید و برنامه را به پوشهٔ برنامه‌ها بکشید. برای ارتقا، ابتدا گرویتی‌بار را ببندید و در صورت نمایش پیام، گزینهٔ **Replace** را بزنید.
-3. گرویتی‌بار را باز کنید. از آیکون نوار منو یا میان‌بر <kbd>⌥⌘A</kbd> استفاده کنید و با **Add New Account** حساب خود را اضافه کنید؛ در صفحهٔ ورود می‌توانید با **Copy Link** لینک را کپی کنید و در مرورگر یا پروفایل دلخواه باز کنید.
+3. گرویتی‌بار را باز کنید. از آیکون نوار منو یا میان‌بر <kbd>⌥⌘A</kbd> استفاده کنید. تب **Antigravity** یا **Codex** را انتخاب کنید و برای افزودن حساب روی **Add Account** بزنید. اگر قبلاً وارد Codex CLI شده باشید، حساب فعلی در تب **Codex** نمایش داده می‌شود.
+
+برای بررسی صحت دانلود، هر دو فایل انتشار را در یک پوشه ذخیره کنید و دستور زیر را در همان پوشه اجرا کنید.
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt
+```
 
 ممکن است مک در اولین اجرا از شما تأیید بخواهد. [راهنمای اپل](https://support.apple.com/en-us/102445)
 
-### بررسی سهمیه
+### مدیریت حساب‌های Codex
+
+پس از نصب [ابزار رسمی Codex](https://developers.openai.com/codex/cli/)، تب **Codex** را انتخاب کنید. حساب فعلی به‌صورت خودکار نمایش داده می‌شود. با **Add Account** هر حساب جدید را در پروفایل جداگانه‌ای اضافه کنید.
+
+با **Refresh** می‌توانید پلن، سهمیه و زمان ریست همهٔ حساب‌ها را بررسی کنید. گرویتی‌بار هر بار تا دو حساب را هم‌زمان بررسی می‌کند و از حساب انتخاب‌شده شروع می‌کند. به‌محض تأیید حساب، می‌توانید حتی حین دریافت سهمیه به آن سوییچ کنید. با باز کردن دوبارهٔ منو یا تب، نتایج موفق پس از پنج دقیقه و موارد ناموفق پس از ۳۰ ثانیه دوباره بررسی می‌شوند.
+
+- برای ورود روی همین مک، **Sign In with Browser** را بزنید. با **Open Browser** صفحهٔ ورود را باز کنید یا با **Copy Link** لینک را در پروفایل دیگری از مرورگر خودتان باز کنید. گرویتی‌بار را باز نگه دارید تا ورود خودکار تکمیل شود.
+- برای ورود از دستگاه دیگر خودتان، **Use Another Device** را بزنید. نشانی نمایش‌داده‌شده را روی آن دستگاه باز کنید و کد یک‌بارمصرف را در سایت OpenAI وارد کنید. این قابلیت باید برای حساب و فضای کاری شما فعال باشد.
+- کنار حساب موردنظر **Switch** را بزنید، سپس با **Open Codex** آن را در ترمینال باز کنید. انتخاب شما بعد از بستن برنامه هم حفظ می‌شود. نشست‌های باز و اجرای مستقیم دستور `codex` تنظیمات خودشان را حفظ می‌کنند. برای اجرای حساب انتخاب‌شده در پوشهٔ جاری، از دستور بخش انگلیسی استفاده کنید.
+- با روشن کردن **Sync with T3 Code** حساب انتخاب‌شده در سرویس اصلی Codex در T3 Code هم اعمال می‌شود. سپس هر بار که **Switch** را می‌زنید، گرویتی‌بار مسیر **Config folder** همین سرویس را تغییر می‌دهد. فیلد **Account folder** را خالی بگذارید تا اطلاعات ورود از همان پروفایل خوانده شود. برای اطمینان از استفاده از حساب جدید، گفت‌وگوی تازه‌ای باز کنید. سرویس‌های دیگر تغییر نمی‌کنند. خاموش کردن این گزینه مسیر قبلی را برمی‌گرداند. اگر تنظیمات سرویس جای دیگری عوض شده باشد یا در دسترس نباشد، می‌توانید همگام‌سازی را در گرویتی‌بار خاموش کنید و تنظیمات T3 Code دست‌نخورده می‌ماند.
+
+لینک و کد ورود را در اختیار دیگران نگذارید. نیازی به وارد کردن لینک بازگشت یا توکن در برنامه نیست. با **Cancel** می‌توانید ورود را لغو کنید.
+
+### بررسی سهمیهٔ آنتی‌گرویتی
 
 برای بررسی سهمیه، [ابزار خط فرمان رسمی آنتی‌گرویتی](https://antigravity.google/docs/cli/tutorial/) را نصب کنید و با دستور `agy --version` از نصب آن مطمئن شوید. مسیر پیش‌فرض نصب گوگل `~/.local/bin/agy` است. گرویتی‌بار مسیرهای رایج دیگری از جمله `~/.gemini/bin/agy` را هم بررسی می‌کند.
 

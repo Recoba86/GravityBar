@@ -119,8 +119,9 @@ enum MenuBarDisplayMode: String, CaseIterable, Sendable {
     }
 }
 
-enum ActiveScreen: Equatable {
+enum ActiveScreen: Hashable {
     case accounts
+    case codex
     case manage
     case addWizard
     case settings
@@ -2580,7 +2581,7 @@ enum QuotaHelpers {
     /// Tallest account list that still leaves room for the headers, banners, quick actions and footer.
     static func listMaxHeight(screenHeight: CGFloat?) -> CGFloat {
         guard let screenHeight else { return 460 }
-        return min(max(screenHeight - 260, 300), 760)
+        return min(max(screenHeight - 300, 300), 760)
     }
 
     private static func isArgonPool(_ p: QuotaPool) -> Bool {
@@ -2956,7 +2957,7 @@ enum NativeSelfTest {
     // MARK: ListHeight
     private static func checkListHeight() -> Bool {
         guard check(QuotaHelpers.listMaxHeight(screenHeight: nil) == 460, "Unknown screen must keep the default list height"),
-              check(QuotaHelpers.listMaxHeight(screenHeight: 800) == 540, "Small laptop list must leave room for the rest of the popover"),
+              check(QuotaHelpers.listMaxHeight(screenHeight: 800) == 500, "Small laptop list must leave room for the rest of the popover"),
               check(QuotaHelpers.listMaxHeight(screenHeight: 1400) == 760, "Large display list height must be capped"),
               check(QuotaHelpers.listMaxHeight(screenHeight: 480) == 300, "Tiny screen list height must keep its floor") else { return false }
         print("PASS: Account list height follows the screen")
