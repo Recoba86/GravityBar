@@ -1,5 +1,6 @@
 import Carbon
 import Cocoa
+import Combine
 import Foundation
 import SwiftUI
 @preconcurrency import UserNotifications
@@ -40,7 +41,7 @@ final class SwitcherStore: ObservableObject {
     @Published var wizardVerifyingCode: Bool = false
     @Published var wizardBusy: Bool = false
 
-    @AppStorage("menuBarDisplayMode") var menuBarDisplayRaw: String = MenuBarDisplayMode.dualBars.rawValue {
+    @AppStorage("menuBarDisplayMode") var menuBarDisplayRaw: String = MenuBarDisplayMode.weeklyPercent.rawValue {
         didSet { onStatusUpdated?(lastPayload) }
     }
     @AppStorage("accountSortMode") var sortModeRaw: String = AccountSortMode.bestQuota.rawValue
@@ -54,6 +55,12 @@ final class SwitcherStore: ObservableObject {
     @AppStorage("playSounds") var playSounds: Bool = true
     @AppStorage("cliAutoStartGemini5h") var autoStartGemini5h = false {
         didSet { timerStartStatus = nil }
+    }
+    @AppStorage("codexAutoStart5h") var autoStartCodex5h = false {
+        didSet {
+            codex.timerStartStatus = nil
+            if autoStartCodex5h { codex.triggerTimerCheckIfEligible() }
+        }
     }
     @Published var timerStartStatus: String?
     @Published var quotaProgress: String?
@@ -83,9 +90,10 @@ final class SwitcherStore: ObservableObject {
     private var desktopLoginPreparing = false
     private var wizardRestoration: Task<Bool, Never>?
     private var lastLowAlertKey: String?
+    private var cancellables: Set<AnyCancellable> = []
 
     var menuBarDisplayMode: MenuBarDisplayMode {
-        MenuBarDisplayMode(rawValue: menuBarDisplayRaw) ?? .dualBars
+        MenuBarDisplayMode(rawValue: menuBarDisplayRaw) ?? .weeklyPercent
     }
 
     var sortMode: AccountSortMode {
@@ -132,6 +140,15 @@ final class SwitcherStore: ObservableObject {
         self.manifestStore = manifestStore
         self.quotaExecutable = quotaExecutable
         codex.onNotice = { [weak self] in self?.showToast($0) }
+        codex.timerStartEnabled = { [weak self] in self?.autoStartCodex5h == true }
+        Publishers.CombineLatest(codex.$profiles, codex.$selectedID)
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _ in
+                guard let self else { return }
+                self.onStatusUpdated?(self.lastPayload)
+            }
+            .store(in: &cancellables)
         launchAtLogin = FileManager.default.fileExists(atPath: launchAgentURL.path)
     }
 
@@ -989,13 +1006,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try? FileManager.default.removeItem(at: store.manifestStore.accountsDir.appendingPathComponent("warmup_state.json"))
         Task {
             await store.loadInitial()
-            if !isWindowMode { await store.refreshIfDue() }
+            if !isWindowMode {
+                store.codex.scheduleRefresh()
+                await store.refreshIfDue()
+            }
         }
         if !isWindowMode {
             // Check the deadline more often than the refresh interval so a check started
             // between ticks does not postpone the next one by a full interval.
             quotaRefreshTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
                 Task { @MainActor in
+                    self?.store.codex.refreshIfDue()
                     await self?.store.refreshIfDue()
                 }
             }
@@ -1034,13 +1055,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func setupMenuBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            button.image = MenuBarGaugeRenderer.renderImage(geminiPct: nil, claudePct: nil)
             button.imagePosition = .imageLeading
             button.action = #selector(togglePopover(_:))
             button.target = self
             button.toolTip = "GravityBar · Antigravity & Codex (⌥⌘A)"
         }
         self.statusItem = item
+        updateStatusButton(payload: nil)
 
         let hosting = NSHostingController(
             rootView: RootSwitcherView(store: store, isWindowMode: false) {
@@ -1121,7 +1142,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             store.expandedKey = nil
             updateListMaxHeight(for: button.window)
             pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            if store.screen == .codex { store.codex.scheduleRefresh() }
+            if store.screen == .codex || store.menuBarDisplayMode == .weeklyPercent {
+                store.codex.scheduleRefresh()
+            }
         }
         pop.contentViewController?.view.window?.makeKey()
         Task {
@@ -1279,62 +1302,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func updateStatusButton(payload: StatusPayload?) {
         guard let button = statusItem?.button else { return }
         let mode = store.menuBarDisplayMode
+        let activeAG = payload?.accounts.first(where: { $0.isActive })
+        let agWeekly = activeAG.flatMap { QuotaHelpers.geminiWeeklyPool($0.usage)?.remainingPct }
+        let gem = activeAG.flatMap { QuotaHelpers.findPool($0.usage, kind: "gemini")?.remainingPct }
+        let cla = activeAG.flatMap { QuotaHelpers.findPool($0.usage, kind: "claude")?.remainingPct }
+        let codexWeekly = store.codex.quota?.weeklyRemaining
 
-        guard let payload = payload else {
+        switch mode {
+        case .weeklyPercent:
+            button.image = nil
+            button.attributedTitle = MenuBarTitleFormatter.weeklyPairAttributedTitle(
+                antigravityWeekly: agWeekly,
+                codexWeekly: codexWeekly
+            )
+        case .dualBars:
+            button.attributedTitle = NSAttributedString()
             button.title = ""
-            if mode == .dualBars {
-                button.image = MenuBarGaugeRenderer.renderImage(geminiPct: nil, claudePct: nil)
-            } else if let img = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "GravityBar") {
+            button.image = MenuBarGaugeRenderer.renderImage(geminiPct: gem, claudePct: cla)
+        case .percentage:
+            button.attributedTitle = NSAttributedString()
+            if let img = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "GravityBar") {
                 img.isTemplate = true
                 button.image = img
             }
-            return
-        }
-
-        if let active = payload.accounts.first(where: { $0.isActive }) {
-            let gem = QuotaHelpers.findPool(active.usage, kind: "gemini")?.remainingPct
-            let cla = QuotaHelpers.findPool(active.usage, kind: "claude")?.remainingPct
-
-            switch mode {
-            case .dualBars:
-                button.image = MenuBarGaugeRenderer.renderImage(geminiPct: gem, claudePct: cla)
-                button.title = ""
-            case .percentage:
-                if let img = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "GravityBar") {
-                    img.isTemplate = true
-                    button.image = img
-                }
-                if let g = gem {
-                    button.title = " \(Int(g.rounded()))%"
-                    button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-                } else {
-                    button.title = ""
-                }
-            case .iconOnly:
-                if let img = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "GravityBar") {
-                    img.isTemplate = true
-                    button.image = img
-                }
+            if let w = agWeekly ?? gem {
+                button.title = " \(QuotaHelpers.remainingText(w, compact: true))"
+                button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            } else {
                 button.title = ""
             }
-            let argon = QuotaHelpers.argonPool(active.usage)?.remainingPct
-            var tipParts = ["GravityBar", active.email]
-            if let g = gem { tipParts.append("Gem \(Int(g.rounded()))%") }
-            if let c = cla { tipParts.append("Cla \(Int(c.rounded()))%") }
-            if let a = argon { tipParts.append("Argon \(Int(a.rounded()))%") }
-            button.toolTip = "\(tipParts.joined(separator: " · ")) (⌥⌘A)"
-        } else {
-            if mode == .dualBars {
-                button.image = MenuBarGaugeRenderer.renderImage(geminiPct: nil, claudePct: nil)
-            } else if let img = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "GravityBar") {
+        case .iconOnly:
+            button.attributedTitle = NSAttributedString()
+            button.title = ""
+            if let img = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "GravityBar") {
                 img.isTemplate = true
                 button.image = img
             }
-            button.title = ""
-            button.toolTip = payload.hasActiveSession
-                ? "GravityBar · Active Session (Unsaved)"
-                : "GravityBar · Not Signed In"
         }
+
+        var tipParts = ["GravityBar"]
+        if let active = activeAG {
+            let agLabel = active.displayTitle
+            if let w = agWeekly {
+                tipParts.append("Antigravity (\(agLabel)): \(QuotaHelpers.remainingText(w, compact: true)) weekly")
+            } else {
+                tipParts.append("Antigravity (\(agLabel))")
+            }
+        } else if payload?.hasActiveSession == true {
+            tipParts.append("Antigravity: Active Session (Unsaved)")
+        }
+        if let codexAccount = store.codex.account {
+            let cxName = codexAccount.email.isEmpty ? (store.codex.selected?.title ?? "Codex") : codexAccount.email
+            if let cw = codexWeekly {
+                tipParts.append("Codex (\(cxName)): \(cw)% weekly")
+            } else {
+                tipParts.append("Codex (\(cxName))")
+            }
+        }
+        button.toolTip = "\(tipParts.joined(separator: " · ")) (⌥⌘A)"
     }
 }
 

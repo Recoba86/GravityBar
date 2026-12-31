@@ -439,7 +439,22 @@ def _make_quota_pool(name, group_name, window_label, rem_val, reset_time, models
     return pool
 
 
-def parse_agy_quota_json(raw_text, known_email=None, saved_plan_label=None):
+def _extract_quota_plan_tier(root):
+    if not isinstance(root, dict):
+        return None
+    command = root.get('command')
+    data = command.get('data') if isinstance(command, dict) else None
+    for candidate in (
+        data.get('plan_tier') if isinstance(data, dict) else None,
+        data.get('plan') if isinstance(data, dict) else None,
+        root.get('plan_tier'),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def parse_agy_quota_json(raw_text, known_email=None, saved_plan_label=None, detected_tier=None):
     """Parse `agy -p /quota --output-format json` into GravityBar's usage shape."""
     try:
         root = json.loads(raw_text)
@@ -499,8 +514,11 @@ def parse_agy_quota_json(raw_text, known_email=None, saved_plan_label=None):
     gemini = [p for p in pools if 'gemini' in p['group_name'].lower() and 'argon' not in p['group_name'].lower()]
     daily = next((p for p in gemini if p['window_label'] == '5h limit'), None)
     weekly = next((p for p in gemini if p['window_label'] == 'Weekly limit'), None)
-    tier = saved_plan_label.strip() if isinstance(saved_plan_label, str) else ''
-    return {
+    clean_saved = saved_plan_label.strip() if isinstance(saved_plan_label, str) else ''
+    raw_detected = detected_tier if isinstance(detected_tier, str) and detected_tier.strip() else _extract_quota_plan_tier(root)
+    resolved_detected = raw_detected.strip() if isinstance(raw_detected, str) and raw_detected.strip() else None
+    tier = clean_saved or resolved_detected or ''
+    result = {
         'email': known_email or 'Unknown',
         'tier': tier,
         'session': daily,
@@ -508,6 +526,9 @@ def parse_agy_quota_json(raw_text, known_email=None, saved_plan_label=None):
         'weekly': weekly,
         'pools': pools,
     }
+    if resolved_detected:
+        result['detected_tier'] = resolved_detected
+    return result
 
 
 def _credential_file_text(token_str):
@@ -555,6 +576,104 @@ def fetch_antigravity_usage(token_str, known_email=None, on_token_refreshed=None
         return None, f"Could not prepare or run the Antigravity CLI: {exc}"
 
 
+PLAN_TIER_TIMEOUT_SECS = 10
+
+
+def _detect_agy_plan_tier(agy, home, shim_dir, timeout=PLAN_TIER_TIMEOUT_SECS):
+    """Read the official `plan_tier` from `agy`'s documented `statusLine` JSON in a PTY."""
+    try:
+        import pty
+        import select
+        import shlex
+        import struct
+        import termios
+    except ImportError:
+        return None
+
+    out_path = os.path.join(home, 'statusline.json')
+    tmp_path = os.path.join(home, 'statusline.json.tmp')
+    script_path = os.path.join(home, 'statusline.sh')
+    try:
+        fd = os.open(script_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(f"#!/bin/sh\n/bin/cat > {shlex.quote(tmp_path)} && /bin/mv {shlex.quote(tmp_path)} {shlex.quote(out_path)}\nprintf ok\n")
+    except OSError:
+        return None
+
+    settings = json.dumps({"statusLine": {"type": "command", "command": script_path, "enabled": True}})
+    env = _agy_quota_env(home, shim_dir)
+    env['TERM'] = 'xterm-256color'
+
+    try:
+        master, slave = pty.openpty()
+    except OSError:
+        return None
+
+    proc = None
+    try:
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+        except OSError:
+            pass
+        proc = subprocess.Popen(
+            [agy, '--no-server', '--settings', settings],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            cwd=home,
+            close_fds=True,
+        )
+    except OSError:
+        os.close(master)
+        os.close(slave)
+        return None
+    os.close(slave)
+
+    def _read_plan_tier():
+        try:
+            with open(out_path, 'r', encoding='utf-8') as f:
+                obj = json.load(f)
+            val = obj.get('plan_tier') if isinstance(obj, dict) else None
+            return val.strip() if isinstance(val, str) and val.strip() else None
+        except Exception:
+            return None
+
+    detected = None
+    deadline = time.monotonic() + max(0.5, timeout)
+    try:
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    if not os.read(master, 4096):
+                        break
+                except OSError:
+                    break
+            detected = _read_plan_tier()
+            if detected:
+                break
+            if proc.poll() is not None:
+                detected = _read_plan_tier()
+                break
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        try:
+            os.close(master)
+        except OSError:
+            pass
+    return detected or _read_plan_tier()
+
+
 def _run_agy_quota(agy, cred, home, known_email, on_token_refreshed, saved_plan_label):
     shim_dir = os.path.join(home, 'bin')
     cli_dir = os.path.join(home, '.gemini', 'antigravity-cli')
@@ -590,6 +709,13 @@ def _run_agy_quota(agy, cred, home, known_email, on_token_refreshed, saved_plan_
         if 'accounts.google.com' in diagnostics or 'authentication' in diagnostics:
             return None, "Sign-in expired. Add this account again."
         return None, "The Antigravity CLI did not report a quota."
+
+    if not usage.get('detected_tier'):
+        detected_tier = _detect_agy_plan_tier(agy, home, shim_dir)
+        if detected_tier:
+            usage['detected_tier'] = detected_tier
+            if not (isinstance(saved_plan_label, str) and saved_plan_label.strip()):
+                usage['tier'] = detected_tier
 
     try:
         with open(token_path, 'r', encoding='utf-8') as f:
@@ -1774,7 +1900,8 @@ def set_account_plan(account_key, plan_label):
 
     def _update_tier_cache(c):
         if account_key in c and isinstance(c[account_key], dict):
-            c[account_key]['tier'] = clean_plan
+            detected = c[account_key].get('detected_tier')
+            c[account_key]['tier'] = clean_plan or (detected.strip() if isinstance(detected, str) else '')
             return True
         return False
     _update_usage_cache(_update_tier_cache)
@@ -1818,8 +1945,23 @@ def _gemini_pools(usage_obj):
         return pool if not named or (_is_gemini_pool(pool) and _is_weekly_pool(pool) == weekly) else None
     return legacy('daily', False), legacy('weekly', True)
 
+def _classify_plan_is_premium(raw, fallback):
+    label = (raw or '').replace('Antigravity ', '').replace('Google AI ', '').strip().lower()
+    if not label:
+        return None
+    if 'ultra' in label:
+        return True
+    if 'trial' in label:
+        return fallback
+    if 'team' in label or 'enterprise' in label or 'pro' in label:
+        return True
+    if 'free' in label or 'plus' in label or 'starter' in label:
+        return False
+    return fallback
+
+
 def _is_premium_account(item):
-    """Mirror PlanTag: a saved plan label wins over the access detected from reported models."""
+    """Mirror PlanTag: a saved plan label wins over detected_tier, then reported models."""
     usage = item.get('usage')
     pools = usage.get('pools') if isinstance(usage, dict) else None
     pools = [p for p in pools if isinstance(p, dict)] if isinstance(pools, list) else []
@@ -1827,11 +1969,15 @@ def _is_premium_account(item):
     detected = any('neon' in m or 'carbon' in m for m in models) or any(
         'claude' in _pool_text(p, 'group_name') or 'gpt' in _pool_text(p, 'group_name') for p in pools)
     plan = item.get('plan_label')
-    label = plan.replace('Antigravity ', '').strip().lower() if isinstance(plan, str) else ''
-    if 'ultra' in label or 'pro' in label:
-        return True
-    if 'free' in label or 'plus' in label:
-        return False
+    if isinstance(plan, str) and plan.strip():
+        classified = _classify_plan_is_premium(plan, detected)
+        if classified is not None:
+            return classified
+    cli_tier = usage.get('detected_tier') if isinstance(usage, dict) else None
+    if isinstance(cli_tier, str) and cli_tier.strip():
+        classified = _classify_plan_is_premium(cli_tier, detected)
+        if classified is not None:
+            return classified
     return detected
 
 def _weekly_reset_rank(five, weekly, now):
@@ -2048,7 +2194,8 @@ def get_status_payload(force_refresh=False, cached_only=False, on_progress=None)
         plan_lbl = v.get('plan_label', '') if isinstance(v.get('plan_label'), str) else ''
         if isinstance(u_obj, dict):
             u_obj = dict(u_obj)
-            u_obj['tier'] = plan_lbl.strip()
+            detected = u_obj.get('detected_tier')
+            u_obj['tier'] = plan_lbl.strip() or (detected.strip() if isinstance(detected, str) else '')
         resolved_email = v.get('email') or (u_obj.get('email') if isinstance(u_obj, dict) and u_obj.get('email') != 'Unknown' else None) or k
 
         accounts_out.append({

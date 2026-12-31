@@ -95,7 +95,8 @@ struct CodexView: View {
                             .truncationMode(.middle)
                             .help(profile.title)
                         if let plan = profile.account?.plan, !plan.isEmpty {
-                            Text(plan.capitalized)
+                            let label = plan.lowercased() == "promax" ? "Pro Max" : plan.capitalized
+                            Text(label)
                                 .font(.system(size: 10, weight: .medium))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)

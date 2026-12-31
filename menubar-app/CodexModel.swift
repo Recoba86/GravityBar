@@ -37,6 +37,7 @@ final class CodexModel: ObservableObject {
     @Published private(set) var syncT3 = false
     @Published private(set) var syncIssue: String?
     @Published private(set) var showT3 = false
+    @Published var timerStartStatus: String?
 
     var busy: Bool { refreshing || signingIn }
     var canStartLogin: Bool {
@@ -44,12 +45,16 @@ final class CodexModel: ObservableObject {
             && (!refreshing || profiles.allSatisfy { $0.checked || $0.issue != nil })
     }
     var onNotice: ((String) -> Void)?
+    var timerStartEnabled: () -> Bool = { false }
     private let store: CodexProfiles
     private let t3: CodexT3Sync
     private let makeRPC: (URL) -> CodexTransport
+    private let runTimerPrompt: (URL, @escaping (Result<Void, Error>) -> Void) -> Void
     private let reader: CodexRefresh
     private let now: () -> Date
     private var nextRead: [UUID?: Date] = [:]
+    private var lastObservations: [UUID?: CodexTimerCheck.Observation] = [:]
+    private var timerInFlight = Set<UUID?>()
     private var rpc: CodexTransport?
     private var timeout: DispatchWorkItem?
     private var copiedChange: Int?
@@ -64,11 +69,15 @@ final class CodexModel: ObservableObject {
 
     init(store: CodexProfiles = CodexProfiles(), t3: CodexT3Sync = .local,
          now: @escaping () -> Date = Date.init,
-         makeRPC: @escaping (URL) -> CodexTransport = { CodexTransport(home: $0) }) {
+         makeRPC: @escaping (URL) -> CodexTransport = { CodexTransport(home: $0) },
+         runTimerPrompt: @escaping (URL, @escaping (Result<Void, Error>) -> Void) -> Void = { home, done in
+             CodexTransport.runTimerPrompt(home: home, completion: done)
+         }) {
         self.store = store
         self.t3 = t3
         self.now = now
         self.makeRPC = makeRPC
+        self.runTimerPrompt = runTimerPrompt
         reader = CodexRefresh(store: store, makeRPC: makeRPC)
     }
 
@@ -83,6 +92,22 @@ final class CodexModel: ObservableObject {
 
     func refreshIfDue() { refresh(force: false) }
     func refresh() { refresh(force: true) }
+
+    /// When the user turns on the 5h Codex timer, immediately recheck any 100%-5h profile
+    /// whose prior observation is already at least 15 seconds old instead of waiting 5 minutes.
+    func triggerTimerCheckIfEligible() {
+        guard !shuttingDown, timerStartEnabled() else { return }
+        let timestamp = now()
+        var triggered = false
+        for (id, obs) in lastObservations {
+            if obs.quota.fiveHourWindow?.remaining == 100,
+               timestamp.timeIntervalSince(obs.observedAt) >= 15 {
+                nextRead.removeValue(forKey: id)
+                triggered = true
+            }
+        }
+        if triggered { scheduleRefresh() }
+    }
 
     private func refresh(force: Bool) {
         guard !shuttingDown, rpc == nil, !busy else { return }
@@ -109,6 +134,7 @@ final class CodexModel: ObservableObject {
                 profiles = ids.map { old[$0] ?? CodexProfile(id: $0) }
                 let known = Set(ids)
                 nextRead = nextRead.filter { known.contains($0.key) }
+                lastObservations = lastObservations.filter { known.contains($0.key) }
             }
             guard !due.isEmpty else { return }
             // A prior read may describe a different account after an external CLI login.
@@ -142,7 +168,48 @@ final class CodexModel: ObservableObject {
     }
 
     private func recordRead(_ row: CodexProfile) {
-        nextRead[row.id] = now().addingTimeInterval(row.issue == nil ? 300 : 30)
+        let timestamp = now()
+        nextRead[row.id] = timestamp.addingTimeInterval(row.issue == nil ? 300 : 30)
+        guard row.issue == nil, let account = row.account, let quota = row.quota else { return }
+        let previous = lastObservations[row.id]
+        lastObservations[row.id] = CodexTimerCheck.Observation(quota: quota, observedAt: timestamp)
+        guard !shuttingDown, timerStartEnabled(), !timerInFlight.contains(row.id),
+              CodexTimerCheck.canStart(account: account, quota: quota, previous: previous, now: timestamp) else { return }
+        startTimerIfNeeded(for: row, account: account, now: timestamp)
+    }
+
+    private func startTimerIfNeeded(for row: CodexProfile, account: CodexAccount, now timestamp: Date) {
+        let idKey = CodexTimerCheck.accountIdentifier(account: account, profileID: row.id)
+        do {
+            guard try store.reserveTimerStart(identifier: idKey, now: timestamp) else { return }
+        } catch {
+            timerStartStatus = "Could not save Codex timer state. No message sent."
+            return
+        }
+        guard !shuttingDown, timerStartEnabled() else { return }
+        let home: URL
+        do { home = try store.home(for: row.id) }
+        catch {
+            timerStartStatus = "\(row.title) · Codex profile folder unavailable."
+            return
+        }
+        let profileID = row.id
+        let title = row.title
+        timerInFlight.insert(profileID)
+        timerStartStatus = "\(title) · Sending a short Codex prompt…"
+        runTimerPrompt(home) { [weak self] result in
+            guard let self else { return }
+            self.timerInFlight.remove(profileID)
+            guard !self.shuttingDown else { return }
+            switch result {
+            case .failure(let err):
+                self.timerStartStatus = "\(title) · \(err.localizedDescription)"
+            case .success:
+                self.timerStartStatus = "\(title) · 5h timer started (\(self.now().formatted(date: .omitted, time: .shortened)))"
+                self.nextRead.removeValue(forKey: profileID)
+                self.scheduleRefresh()
+            }
+        }
     }
 
     // A missing previously selected folder must not prevent switching away.

@@ -86,6 +86,92 @@ final class CodexTransport {
         }
     }
 
+    /// Sends a minimal ephemeral read-only prompt via the official `codex exec` CLI for one
+    /// Codex profile so its idle 5-hour quota window begins counting down.
+    static func runTimerPrompt(
+        home: URL,
+        executable: URL? = nil,
+        timeout: TimeInterval = 45,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = executeTimerPrompt(home: home, executable: executable, timeout: timeout)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private static func executeTimerPrompt(home: URL, executable: URL?, timeout: TimeInterval) -> Result<Void, Error> {
+        var environment = ProcessInfo.processInfo.environment
+        guard let binary = Self.resolveBinary(environment: &environment, executable: executable) else {
+            return .failure(Failure.missing)
+        }
+        Self.configure(&environment, home: home)
+
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("gravitybar_codex_timer_\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: workDir) }
+        do {
+            try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return .failure(Failure.launch)
+        }
+        environment["PWD"] = workDir.path
+
+        let prompt = "Reply only with OK. Do not run commands or read files."
+        let primaryArgs = [
+            "exec", "--ephemeral", "--skip-git-repo-check",
+            "--ignore-user-config", "--ignore-rules",
+            "-s", "read-only", "--web-search", "disabled",
+            "-C", workDir.path, prompt
+        ]
+        let fallbackArgs = [
+            "exec", "--ephemeral", "--skip-git-repo-check",
+            "-s", "read-only", "-C", workDir.path, prompt
+        ]
+
+        func runOnce(_ args: [String]) -> (status: Int32, timedOut: Bool, stderr: String)? {
+            let task = Process()
+            task.executableURL = binary
+            task.arguments = args
+            task.currentDirectoryURL = workDir
+            task.environment = environment
+            task.standardInput = FileHandle.nullDevice
+            let errURL = workDir.appendingPathComponent("stderr-\(UUID().uuidString)")
+            guard fm.createFile(atPath: errURL.path, contents: nil, attributes: [.posixPermissions: 0o600]),
+                  let errHandle = try? FileHandle(forWritingTo: errURL) else { return nil }
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = errHandle
+
+            let done = DispatchSemaphore(value: 0)
+            task.terminationHandler = { _ in done.signal() }
+            do {
+                try task.run()
+            } catch {
+                try? errHandle.close()
+                return nil
+            }
+            let waitResult = done.wait(timeout: .now() + max(1, timeout))
+            var timedOut = false
+            if waitResult == .timedOut {
+                timedOut = true
+                if task.isRunning { kill(task.processIdentifier, SIGKILL) }
+                _ = done.wait(timeout: .now() + 2)
+            }
+            try? errHandle.close()
+            let errData = (try? Data(contentsOf: errURL)) ?? Data()
+            let errText = String(decoding: errData.prefix(4096), as: UTF8.self)
+            return (task.terminationStatus, timedOut, errText)
+        }
+
+        guard var outcome = runOnce(primaryArgs) else { return .failure(Failure.launch) }
+        if !outcome.timedOut && outcome.status != 0 && outcome.stderr.localizedCaseInsensitiveContains("unexpected argument") {
+            guard let retry = runOnce(fallbackArgs) else { return .failure(Failure.launch) }
+            outcome = retry
+        }
+        if outcome.timedOut { return .failure(Failure.timeout) }
+        return outcome.status == 0 ? .success(()) : .failure(Failure.rejected)
+    }
+
     func start(_ completion: @escaping (Result<Void, Error>) -> Void) {
         guard process == nil, startup == nil else { return completion(.failure(Failure.running)) }
         let token = Progress(totalUnitCount: 1)

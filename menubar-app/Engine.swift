@@ -82,11 +82,12 @@ enum AccountSortMode: String, CaseIterable, Sendable {
 }
 
 enum AccountPlanFilter: String, CaseIterable, Sendable {
-    case all, pro, basic
+    case all, ultra, pro, basic
 
     var title: String {
         switch self {
         case .all: return "All"
+        case .ultra: return "Ultra"
         case .pro: return "Pro"
         case .basic: return "Basic"
         }
@@ -97,7 +98,8 @@ enum AccountPlanFilter: String, CaseIterable, Sendable {
         guard self != .all else { return accounts }
         return accounts.filter { account in
             switch PlanTag(planLabel: account.planLabel, usage: account.usage)?.access {
-            case .pro, .ultra: return self == .pro
+            case .ultra, .ultra5x, .ultra20x: return self == .ultra
+            case .pro: return self == .pro
             case .basic: return self == .basic
             case nil: return false
             }
@@ -106,14 +108,16 @@ enum AccountPlanFilter: String, CaseIterable, Sendable {
 }
 
 enum MenuBarDisplayMode: String, CaseIterable, Sendable {
+    case weeklyPercent = "weekly_pct"
     case dualBars = "dual"
     case percentage = "pct"
     case iconOnly = "icon"
 
     var title: String {
         switch self {
+        case .weeklyPercent: return "Weekly %"
         case .dualBars: return "Dual Bars"
-        case .percentage: return "Percent"
+        case .percentage: return "Single %"
         case .iconOnly: return "Icon Only"
         }
     }
@@ -203,6 +207,7 @@ struct AccountItem: Codable, Identifiable, Sendable {
 struct UsageInfo: Codable, Sendable {
     let email: String?
     let tier: String?
+    let detectedTier: String?
     let daily: QuotaPool?
     let weekly: QuotaPool?
     let pools: [QuotaPool]?
@@ -210,7 +215,26 @@ struct UsageInfo: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case email, tier, daily, weekly, pools
+        case detectedTier = "detected_tier"
         case checkedAt = "checked_at"
+    }
+
+    init(
+        email: String?,
+        tier: String?,
+        detectedTier: String? = nil,
+        daily: QuotaPool?,
+        weekly: QuotaPool?,
+        pools: [QuotaPool]?,
+        checkedAt: Int? = nil
+    ) {
+        self.email = email
+        self.tier = tier
+        self.detectedTier = detectedTier
+        self.daily = daily
+        self.weekly = weekly
+        self.pools = pools
+        self.checkedAt = checkedAt
     }
 }
 
@@ -936,9 +960,11 @@ final class NativeManifestStore: @unchecked Sendable {
         }
         _mutateCacheUnlocked { dict in
             if let existing = dict[key] {
+                let effectiveTier = clean.isEmpty ? (existing.detectedTier ?? "") : clean
                 let updated = UsageInfo(
                     email: existing.email,
-                    tier: clean,
+                    tier: effectiveTier,
+                    detectedTier: existing.detectedTier,
                     daily: existing.daily,
                     weekly: existing.weekly,
                     pools: existing.pools,
@@ -1220,27 +1246,160 @@ enum NativeQuotaFetcher {
         return env
     }
 
-    /// Runs `agy -p /quota --output-format json` for one credential in an isolated profile.
+    static let planTierTimeoutSeconds: TimeInterval = 10
+
+    /// Runs `agy -p /quota --output-format json` for one credential in an isolated profile,
+    /// then reads the official CLI's `statusLine` JSON `plan_tier` when not already reported.
     /// Returns the parsed usage plus the credential the CLI left behind (it may have refreshed it).
     static func runQuotaCheck(
         tokenStr: String,
         knownEmail: String?,
         savedPlanLabel: String?,
         executable: String? = OfficialAgyLoginSession.findAgyExecutable(),
-        timeout: TimeInterval = quotaTimeoutSeconds
+        timeout: TimeInterval = quotaTimeoutSeconds,
+        detectPlan: Bool = true
     ) async -> Result<(usage: UsageInfo, updatedToken: String?), QuotaCheckError> {
-        let result = await runCLI(tokenStr: tokenStr, arguments: ["-p", "/quota"], executable: executable, timeout: timeout)
+        let result = await runCLI(
+            tokenStr: tokenStr,
+            arguments: ["-p", "/quota"],
+            executable: executable,
+            timeout: timeout,
+            probePlanTier: detectPlan
+        )
         return result.flatMap { reply in
-            guard let usage = parseQuotaJSON(reply.output, resolvedEmail: knownEmail, savedPlanLabel: savedPlanLabel) else {
+            guard let usage = parseQuotaJSON(
+                reply.output,
+                resolvedEmail: knownEmail,
+                savedPlanLabel: savedPlanLabel,
+                detectedTier: reply.detectedTier
+            ) else {
                 return .failure(.failed("The Antigravity CLI did not report a quota."))
             }
             return .success((usage, reply.updatedToken))
         }
     }
 
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Reads the official `plan_tier` field from `agy`'s documented `statusLine` JSON payload
+    /// in the same isolated profile. Non-fatal: returns `nil` if the CLI exits without reporting one.
+    private static func detectPlanTier(
+        in root: URL, shimDir: URL, executable agy: String, timeout: TimeInterval
+    ) async -> String? {
+        let fm = FileManager.default
+        let outURL = root.appendingPathComponent("statusline.json")
+        let tmpURL = root.appendingPathComponent("statusline.json.tmp")
+        let scriptURL = root.appendingPathComponent("statusline.sh")
+        let script = "#!/bin/sh\n/bin/cat > \(shellQuote(tmpURL.path)) && /bin/mv \(shellQuote(tmpURL.path)) \(shellQuote(outURL.path))\nprintf ok\n"
+        let settingsObj: [String: Any] = [
+            "statusLine": [
+                "type": "command",
+                "command": scriptURL.path,
+                "enabled": true
+            ]
+        ]
+        guard let settingsData = try? JSONSerialization.data(withJSONObject: settingsObj),
+              let settingsJSON = String(data: settingsData, encoding: .utf8) else {
+            return nil
+        }
+        do {
+            try Data(script.utf8).write(to: scriptURL, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+        } catch {
+            return nil
+        }
+
+        return await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var masterFD: Int32 = -1
+                var slaveFD: Int32 = -1
+                var ws = winsize(ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0)
+                guard openpty(&masterFD, &slaveFD, nil, nil, &ws) == 0 else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                _ = fcntl(masterFD, F_SETFD, FD_CLOEXEC)
+                let flags = fcntl(masterFD, F_GETFL)
+                if flags >= 0 { _ = fcntl(masterFD, F_SETFL, flags | O_NONBLOCK) }
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: agy)
+                proc.arguments = ["--no-server", "--settings", settingsJSON]
+                proc.currentDirectoryURL = root
+                var env = quotaEnvironment(home: root.path, shimDir: shimDir.path)
+                env["TERM"] = "xterm-256color"
+                proc.environment = env
+
+                let slaveHandle = FileHandle(fileDescriptor: slaveFD, closeOnDealloc: false)
+                proc.standardInput = slaveHandle
+                proc.standardOutput = slaveHandle
+                proc.standardError = slaveHandle
+
+                do {
+                    try proc.run()
+                } catch {
+                    Darwin.close(slaveFD)
+                    Darwin.close(masterFD)
+                    cont.resume(returning: nil)
+                    return
+                }
+                Darwin.close(slaveFD)
+
+                var detected: String?
+                var buf = [UInt8](repeating: 0, count: 4096)
+                func drainPTY() {
+                    while true {
+                        let n = Darwin.read(masterFD, &buf, buf.count)
+                        if n <= 0 { break }
+                    }
+                }
+                func readPlanTier() -> String? {
+                    guard let data = try? Data(contentsOf: outURL),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let raw = obj["plan_tier"] as? String else { return nil }
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty ? nil : trimmed
+                }
+
+                let deadline = Date().addingTimeInterval(max(0.5, timeout))
+                while Date() < deadline {
+                    drainPTY()
+                    if let tier = readPlanTier() {
+                        detected = tier
+                        break
+                    }
+                    if !proc.isRunning {
+                        detected = readPlanTier()
+                        break
+                    }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGTERM)
+                    let termDeadline = Date().addingTimeInterval(0.4)
+                    while proc.isRunning && Date() < termDeadline {
+                        drainPTY()
+                        Thread.sleep(forTimeInterval: 0.025)
+                    }
+                    if proc.isRunning {
+                        kill(proc.processIdentifier, SIGKILL)
+                    }
+                }
+                proc.waitUntilExit()
+                drainPTY()
+                Darwin.close(masterFD)
+                if detected == nil { detected = readPlanTier() }
+                cont.resume(returning: detected)
+            }
+        }
+    }
+
     private static func runCLI(
-        tokenStr: String, arguments: [String], executable: String?, timeout: TimeInterval
-    ) async -> Result<(output: Data, updatedToken: String?), QuotaCheckError> {
+        tokenStr: String, arguments: [String], executable: String?, timeout: TimeInterval, probePlanTier: Bool = false
+    ) async -> Result<(output: Data, updatedToken: String?, detectedTier: String?), QuotaCheckError> {
         guard let agy = executable else { return .failure(.cliNotFound) }
         guard let credData = credentialFileData(from: tokenStr) else { return .failure(.badCredential) }
 
@@ -1317,13 +1476,31 @@ enum NativeQuotaFetcher {
             return .failure(.failed("The Antigravity CLI did not complete the request."))
         }
 
+        var detectedTier = extractQuotaPlanTier(from: envelope)
+        if probePlanTier && detectedTier == nil {
+            detectedTier = await detectPlanTier(
+                in: root, shimDir: shimDir, executable: agy, timeout: min(timeout, planTierTimeoutSeconds)
+            )
+        }
+
         var updated: String?
         if let newData = try? Data(contentsOf: tokenURL), newData != credData,
            let obj = try? JSONSerialization.jsonObject(with: newData) as? [String: Any],
            obj["token"] is [String: Any] {
             updated = "go-keyring-base64:" + newData.base64EncodedString()
         }
-        return .success((output, updated))
+        return .success((output, updated, detectedTier))
+    }
+
+    private static func extractQuotaPlanTier(from root: [String: Any]) -> String? {
+        let payload = (root["command"] as? [String: Any])?["data"] as? [String: Any]
+        for candidate in [payload?["plan_tier"], payload?["plan"], root["plan_tier"]] {
+            if let str = candidate as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return nil
     }
 
     private static func readQuotaOutput(_ url: URL) -> Data {
@@ -1333,7 +1510,12 @@ enum NativeQuotaFetcher {
     }
 
     /// Parses `agy -p /quota --output-format json` output (`command.data.groups[].buckets[]`).
-    static func parseQuotaJSON(_ data: Data, resolvedEmail: String?, savedPlanLabel: String?) -> UsageInfo? {
+    static func parseQuotaJSON(
+        _ data: Data,
+        resolvedEmail: String?,
+        savedPlanLabel: String?,
+        detectedTier: String? = nil
+    ) -> UsageInfo? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (root["status"] as? String)?.uppercased() == "SUCCESS",
               let command = root["command"] as? [String: Any],
@@ -1405,11 +1587,15 @@ enum NativeQuotaFetcher {
             return ra != rb ? ra < rb : a.offset < b.offset
         }.map(\.element)
 
-        let tier = savedPlanLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let usage = UsageInfo(email: resolvedEmail, tier: tier, daily: nil, weekly: nil, pools: pools)
+        let cleanSaved = savedPlanLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawDetected = (detectedTier ?? extractQuotaPlanTier(from: root))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedDetected = (rawDetected?.isEmpty == false) ? rawDetected : nil
+        let tier = !cleanSaved.isEmpty ? cleanSaved : (resolvedDetected ?? "")
+        let usage = UsageInfo(email: resolvedEmail, tier: tier, detectedTier: resolvedDetected, daily: nil, weekly: nil, pools: pools)
         return UsageInfo(
             email: resolvedEmail ?? "Unknown",
             tier: tier,
+            detectedTier: resolvedDetected,
             daily: QuotaHelpers.gemini5hPool(usage),
             weekly: QuotaHelpers.geminiWeeklyPool(usage),
             pools: pools
@@ -1429,7 +1615,7 @@ enum NativeQuotaFetcher {
             key = account.key
             self.remaining = remaining
             let access = PlanTag(planLabel: account.planLabel, usage: account.usage)?.access
-            isPremium = access == .ultra || access == .pro
+            isPremium = access?.isPremium == true
             reset = QuotaHelpers.resetRank(for: account.usage, now: now)
         }
 
@@ -1539,10 +1725,20 @@ enum NativeQuotaFetcher {
                 return
             }
             let check = await runQuotaCheck(tokenStr: current, knownEmail: entry.email,
-                                            savedPlanLabel: entry.planLabel, executable: executable)
+                                            savedPlanLabel: entry.planLabel, executable: executable,
+                                            detectPlan: false)
             if case .success(let verified) = check,
                let recorded = try? store.recordQuota(key: key, entry: saved, token: current,
-                                                    usage: verified.usage, updatedToken: verified.updatedToken),
+                                                    usage: UsageInfo(
+                                                        email: verified.usage.email,
+                                                        tier: verified.usage.tier?.isEmpty == false ? verified.usage.tier : usage.tier,
+                                                        detectedTier: verified.usage.detectedTier ?? usage.detectedTier,
+                                                        daily: verified.usage.daily,
+                                                        weekly: verified.usage.weekly,
+                                                        pools: verified.usage.pools,
+                                                        checkedAt: verified.usage.checkedAt
+                                                    ),
+                                                    updatedToken: verified.updatedToken),
                let pool = QuotaHelpers.gemini5hPool(verified.usage, requireReportedWindow: true),
                pool.remainingPct < 100, let iso = pool.resetIso,
                let reset = parseISODate(iso), reset > Date() {
@@ -1645,7 +1841,16 @@ enum NativeQuotaFetcher {
             let planLbl = entry?.planLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var uObj = usageByKey[k]
             if let u = uObj {
-                uObj = UsageInfo(email: u.email, tier: planLbl, daily: u.daily, weekly: u.weekly, pools: u.pools, checkedAt: u.checkedAt)
+                let effectiveTier = !planLbl.isEmpty ? planLbl : (u.detectedTier ?? "")
+                uObj = UsageInfo(
+                    email: u.email,
+                    tier: effectiveTier,
+                    detectedTier: u.detectedTier,
+                    daily: u.daily,
+                    weekly: u.weekly,
+                    pools: u.pools,
+                    checkedAt: u.checkedAt
+                )
             }
             let resolvedEmail: String
             if let me = entry?.email, !me.isEmpty {
@@ -2311,6 +2516,134 @@ enum MenuBarGaugeRenderer {
     }
 }
 
+enum MenuBarTitleFormatter {
+    private static let badgeSize = NSSize(width: 13.5, height: 13.5)
+
+    static let antigravityBadgeImage: NSImage = renderAntigravityBadge()
+    static let codexBadgeImage: NSImage = renderCodexBadge()
+
+    private static func renderAntigravityBadge() -> NSImage {
+        let size = badgeSize
+        let image = NSImage(size: size, flipped: false) { rect in
+            let bounds = rect.insetBy(dx: 0.25, dy: 0.25)
+            let rounded = NSBezierPath(roundedRect: bounds, xRadius: 3.4, yRadius: 3.4)
+            let gradient = NSGradient(
+                starting: NSColor(calibratedRed: 0.23, green: 0.51, blue: 0.98, alpha: 1),
+                ending: NSColor(calibratedRed: 0.42, green: 0.34, blue: 0.96, alpha: 1)
+            )
+            gradient?.draw(in: rounded, angle: -45)
+            NSColor.white.withAlphaComponent(0.24).setStroke()
+            rounded.lineWidth = 0.6
+            rounded.stroke()
+
+            // Crisp 4-point Gemini/Antigravity sparkle
+            let cx = rect.midX
+            let cy = rect.midY
+            let r: CGFloat = 4.6
+            let c: CGFloat = 1.05
+            let star = NSBezierPath()
+            star.move(to: NSPoint(x: cx, y: cy + r))
+            star.curve(to: NSPoint(x: cx + r, y: cy),
+                       controlPoint1: NSPoint(x: cx + c * 0.4, y: cy + c * 1.15),
+                       controlPoint2: NSPoint(x: cx + c * 1.15, y: cy + c * 0.4))
+            star.curve(to: NSPoint(x: cx, y: cy - r),
+                       controlPoint1: NSPoint(x: cx + c * 1.15, y: cy - c * 0.4),
+                       controlPoint2: NSPoint(x: cx + c * 0.4, y: cy - c * 1.15))
+            star.curve(to: NSPoint(x: cx - r, y: cy),
+                       controlPoint1: NSPoint(x: cx - c * 0.4, y: cy - c * 1.15),
+                       controlPoint2: NSPoint(x: cx - c * 1.15, y: cy - c * 0.4))
+            star.curve(to: NSPoint(x: cx, y: cy + r),
+                       controlPoint1: NSPoint(x: cx - c * 1.15, y: cy + c * 0.4),
+                       controlPoint2: NSPoint(x: cx - c * 0.4, y: cy + c * 1.15))
+            star.close()
+            NSColor.white.setFill()
+            star.fill()
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    private static func renderCodexBadge() -> NSImage {
+        let size = badgeSize
+        let image = NSImage(size: size, flipped: false) { rect in
+            let bounds = rect.insetBy(dx: 0.25, dy: 0.25)
+            let rounded = NSBezierPath(roundedRect: bounds, xRadius: 3.4, yRadius: 3.4)
+            let gradient = NSGradient(
+                starting: NSColor(calibratedRed: 0.06, green: 0.68, blue: 0.52, alpha: 1),
+                ending: NSColor(calibratedRed: 0.05, green: 0.54, blue: 0.46, alpha: 1)
+            )
+            gradient?.draw(in: rounded, angle: -45)
+            NSColor.white.withAlphaComponent(0.24).setStroke()
+            rounded.lineWidth = 0.6
+            rounded.stroke()
+
+            // Crisp OpenAI/Codex 6-petal rosette mark
+            let cx = rect.midX
+            let cy = rect.midY
+            let orbit: CGFloat = 2.15
+            let petalR: CGFloat = 1.95
+            NSColor.white.setStroke()
+            for i in 0..<6 {
+                let angle = CGFloat(i) * (.pi / 3.0) + (.pi / 6.0)
+                let px = cx + cos(angle) * orbit
+                let py = cy + sin(angle) * orbit
+                let petal = NSBezierPath(ovalIn: NSRect(
+                    x: px - petalR, y: py - petalR, width: petalR * 2, height: petalR * 2
+                ))
+                petal.lineWidth = 1.05
+                petal.stroke()
+            }
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    static func weeklyPairText(antigravityWeekly: Double?, codexWeekly: Int?) -> String {
+        let ag = antigravityWeekly.map { QuotaHelpers.remainingText($0, compact: true) } ?? "—"
+        let cx = codexWeekly.map { "\(min(100, max(0, $0)))%" } ?? "—"
+        return "A \(ag) · C \(cx)"
+    }
+
+    static func weeklyPairAttributedTitle(antigravityWeekly: Double?, codexWeekly: Int?) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        func valueColor(for pct: Double?) -> NSColor {
+            guard let pct else { return NSColor.secondaryLabelColor }
+            if pct < 20 { return NSColor.systemRed }
+            if pct < 45 { return NSColor.systemOrange }
+            return NSColor.labelColor
+        }
+        func appendBadge(_ image: NSImage) {
+            let attachment = NSTextAttachment()
+            attachment.image = image
+            attachment.bounds = CGRect(x: 0, y: -2.4, width: badgeSize.width, height: badgeSize.height)
+            result.append(NSAttributedString(attachment: attachment))
+        }
+        func appendItem(image: NSImage, text: String, pct: Double?) {
+            appendBadge(image)
+            result.append(NSAttributedString(string: "\u{2009}", attributes: [
+                .font: NSFont.systemFont(ofSize: 9)
+            ]))
+            result.append(NSAttributedString(string: text, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: valueColor(for: pct)
+            ]))
+        }
+
+        let agText = antigravityWeekly.map { QuotaHelpers.remainingText($0, compact: true) } ?? "—"
+        let cxPct = codexWeekly.map { Double(min(100, max(0, $0))) }
+        let cxText = codexWeekly.map { "\(min(100, max(0, $0)))%" } ?? "—"
+
+        appendItem(image: antigravityBadgeImage, text: agText, pct: antigravityWeekly)
+        result.append(NSAttributedString(string: "  ", attributes: [
+            .font: NSFont.systemFont(ofSize: 10)
+        ]))
+        appendItem(image: codexBadgeImage, text: cxText, pct: cxPct)
+        return result
+    }
+}
+
 // MARK: - Custom GravityBar App Icon Renderer (macOS Squircle + Account Swap + Dual Bars)
 
 enum AppIconRenderer {
@@ -2522,23 +2855,40 @@ enum AppIconRenderer {
 
 // MARK: - Helper Utilities
 
-/// `.ultra` only comes from a label the user set: the CLI reports the same models for Pro and Ultra.
+/// Account subscription tier / model access level.
 enum ModelAccess: Equatable {
-    case ultra, pro, basic
+    case ultra20x, ultra5x, ultra, pro, basic
+
+    var isUltra: Bool {
+        switch self {
+        case .ultra20x, .ultra5x, .ultra: return true
+        case .pro, .basic: return false
+        }
+    }
+
+    var isPremium: Bool {
+        isUltra || self == .pro
+    }
 }
 
-/// The colored tag on an account. A plan label set by the user wins over the detected one.
+/// The colored tag on an account. A plan label set by the user wins over the CLI-detected
+/// `plan_tier`, which in turn wins over the model-list fallback.
 struct PlanTag: Equatable {
     let text: String
     let access: ModelAccess
     let detail: String
 
     /// Stored plan labels offered in the UI. An empty label means automatic detection.
-    static let choices = ["", "Antigravity Pro", "Antigravity Ultra", "Free"]
+    static let choices = ["", "Antigravity Pro", "Antigravity Ultra", "Antigravity Ultra 5x", "Antigravity Ultra 20x", "Free"]
 
     static func shortName(_ planLabel: String) -> String {
-        planLabel.replacingOccurrences(of: "Antigravity ", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var name = planLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["Antigravity ", "Google AI ", "Google One AI "] {
+            if name.lowercased().hasPrefix(prefix.lowercased()) {
+                name = String(name.dropFirst(prefix.count))
+            }
+        }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func choiceTitle(_ planLabel: String, usage: UsageInfo?) -> String {
@@ -2546,28 +2896,97 @@ struct PlanTag: Equatable {
         return PlanTag(planLabel: "", usage: usage).map { "Auto (\($0.text))" } ?? "Auto"
     }
 
-    init?(planLabel: String, usage: UsageInfo?) {
-        let detected = QuotaHelpers.modelAccess(usage)
-        let label = Self.shortName(planLabel)
-        if !label.isEmpty {
-            let lower = label.lowercased()
-            text = label
-            if lower.contains("ultra") {
-                access = .ultra
-            } else if lower.contains("pro") {
-                access = .pro
-            } else if lower.contains("free") || lower.contains("plus") {
-                access = .basic
-            } else {
-                access = detected ?? .basic
+    private static func classify(_ raw: String, fallbackAccess: ModelAccess?) -> (text: String, access: ModelAccess) {
+        let short = shortName(raw)
+        let lower = short.lowercased()
+        let normalized = lower
+            .replacingOccurrences(of: "(", with: " ")
+            .replacingOccurrences(of: ")", with: " ")
+            .replacingOccurrences(of: "·", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+        let tokens = normalized.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+
+        if lower.contains("ultra") {
+            if tokens.contains("20x") || normalized.contains("20x")
+                || tokens.contains("30tb") || normalized.contains("30 tb")
+                || tokens.contains("max") {
+                return ("Ultra 20x", .ultra20x)
             }
+            if tokens.contains("5x") || normalized.contains("5x")
+                || tokens.contains("20tb") || normalized.contains("20 tb")
+                || tokens.contains("lite") {
+                return ("Ultra 5x", .ultra5x)
+            }
+            if let ultraIndex = tokens.firstIndex(of: "ultra") {
+                let extra = tokens.dropFirst(ultraIndex + 1).filter { $0 != "plan" && $0 != "tier" }
+                if !extra.isEmpty {
+                    let suffix = extra.map { $0.hasSuffix("x") ? $0 : $0.capitalized }.joined(separator: " ")
+                    return ("Ultra \(suffix)", .ultra)
+                }
+            }
+            return ("Ultra", .ultra)
+        }
+        if lower.contains("trial") {
+            let text = lower.contains("pro") ? "Pro Trial" : "Trial"
+            return (text, fallbackAccess ?? .basic)
+        }
+        if lower.contains("team") {
+            if lower.contains("premium") { return ("Team+", .pro) }
+            return ("Team", .pro)
+        }
+        if lower.contains("enterprise") {
+            return ("Enterprise", .pro)
+        }
+        if lower.contains("pro") {
+            return ("Pro", .pro)
+        }
+        if lower.contains("plus") {
+            return ("Plus", .basic)
+        }
+        if lower.contains("free") {
+            return ("Free", .basic)
+        }
+        if lower.contains("starter") {
+            return ("Starter", .basic)
+        }
+        return (short, fallbackAccess ?? .basic)
+    }
+
+    init?(planLabel: String, usage: UsageInfo?) {
+        let modelDetected = QuotaHelpers.modelAccess(usage)
+        let manual = Self.shortName(planLabel)
+        if !manual.isEmpty {
+            let classified = Self.classify(planLabel, fallbackAccess: modelDetected)
+            text = classified.text
+            access = classified.access
             detail = "Plan set manually"
             return
         }
-        guard let detected else { return nil }
-        access = detected
-        switch detected {
-        case .ultra, .pro:
+        if let cliTier = usage?.detectedTier?.trimmingCharacters(in: .whitespacesAndNewlines), !cliTier.isEmpty {
+            let classified = Self.classify(cliTier, fallbackAccess: modelDetected)
+            text = classified.text
+            access = classified.access
+            if classified.access == .ultra {
+                detail = "\(cliTier) (detected via Antigravity CLI — choose Ultra 5x or Ultra 20x manually if needed)"
+            } else {
+                detail = "\(cliTier) (detected via Antigravity CLI)"
+            }
+            return
+        }
+        guard let modelDetected else { return nil }
+        access = modelDetected
+        switch modelDetected {
+        case .ultra20x:
+            text = "Ultra 20x"
+            detail = "Google AI Ultra 20x"
+        case .ultra5x:
+            text = "Ultra 5x"
+            detail = "Google AI Ultra 5x"
+        case .ultra:
+            text = "Ultra"
+            detail = "Google AI Ultra"
+        case .pro:
             text = "Pro"
             detail = "Pro-level models available, such as Neon"
         case .basic:
@@ -2877,17 +3296,19 @@ enum NativeSelfTest {
 
     // MARK: PlanFilter
     private static func checkPlanFilter() -> Bool {
-        func account(_ key: String, plan: String = "", models: [String]? = nil) -> AccountItem {
+        func account(_ key: String, plan: String = "", detectedTier: String? = nil, models: [String]? = nil) -> AccountItem {
             let pool = QuotaPool(name: "Gemini Models", groupName: "Gemini Models", windowLabel: "5h limit", usedPct: 0, remainingPct: 100, resetsIn: nil, resetTime: nil, resetShort: nil, resetSecs: nil, resetIso: nil, models: models)
-            let usage = models == nil ? nil : UsageInfo(email: nil, tier: "", daily: nil, weekly: nil, pools: [pool])
+            let usage = (models == nil && detectedTier == nil) ? nil : UsageInfo(email: nil, tier: detectedTier ?? "", detectedTier: detectedTier, daily: nil, weekly: nil, pools: models == nil ? nil : [pool])
             return AccountItem(key: key, label: key, email: "", savedAt: "", storage: "", isActive: false, planLabel: plan, usage: usage)
         }
         let pro = ["Gemini Neon", "Gemini Helium"]
         let basic = ["Gemini Helium"]
         let accounts = [
             account("z-ultra", plan: "Antigravity Ultra", models: basic),
+            account("u-20x", detectedTier: "Google AI Ultra (20x)", models: pro),
             account("untagged"),
             account("m-basic", models: basic),
+            account("t-trial", detectedTier: "Google AI Pro · Trial", models: basic),
             account("y-pro", models: pro),
             account("b-free", plan: "Free", models: pro),
             account("a-pro", plan: "Antigravity Pro")
@@ -2895,8 +3316,9 @@ enum NativeSelfTest {
         func keys(_ filter: AccountPlanFilter) -> [String] { filter.apply(accounts).map(\.key) }
         let results = [
             check(keys(.all) == accounts.map(\.key), "All keeps every account in order (got \(keys(.all)))"),
-            check(keys(.pro) == ["z-ultra", "y-pro", "a-pro"], "Pro includes Ultra and manual labels, in order (got \(keys(.pro)))"),
-            check(keys(.basic) == ["m-basic", "b-free"], "Basic includes manual Free, in order (got \(keys(.basic)))"),
+            check(keys(.ultra) == ["z-ultra", "u-20x"], "Ultra includes manual and detected Ultra tiers (got \(keys(.ultra)))"),
+            check(keys(.pro) == ["y-pro", "a-pro"], "Pro includes Pro accounts only, in order (got \(keys(.pro)))"),
+            check(keys(.basic) == ["m-basic", "t-trial", "b-free"], "Basic includes Basic, Pro Trial, and manual Free, in order (got \(keys(.basic)))"),
             check(AccountPlanFilter.basic.apply([account("untagged")]).isEmpty, "a filter can hide every account")
         ]
         guard results.allSatisfy({ $0 }) else { return false }
@@ -3205,6 +3627,33 @@ enum NativeSelfTest {
             guard check(!fm.fileExists(atPath: dir.appendingPathComponent("unexpected-prompt").path),
                         "failed check never sends a prompt") else { return 1 }
             print("PASS: opt-in CLI timer, quota guards, verification, and persistent cooldown")
+
+            // Verify statusLine plan_tier detection through the official --settings flag.
+            try """
+            #!/usr/bin/python3
+            import json, subprocess, sys
+            args = sys.argv[1:]
+            if "-p" in args and "/quota" in args:
+                print(\(String(reflecting: response)))
+                sys.exit(0)
+            if "--settings" in args:
+                cfg = json.loads(args[args.index("--settings") + 1])
+                cmd = cfg["statusLine"]["command"]
+                subprocess.run([cmd], input=json.dumps({"plan_tier": "Google AI Ultra (20x)"}), text=True, check=True)
+                sys.exit(0)
+            """.write(to: stub, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
+            switch await NativeQuotaFetcher.runQuotaCheck(tokenStr: token, knownEmail: "ultra@example.invalid", savedPlanLabel: nil, executable: stub.path, timeout: 5) {
+            case .success(let detected):
+                guard check(detected.usage.detectedTier == "Google AI Ultra (20x)", "statusLine detects plan_tier from CLI"),
+                      check(detected.usage.tier == "Google AI Ultra (20x)", "detected tier populates tier when no manual plan is saved"),
+                      check(PlanTag(planLabel: "", usage: detected.usage).map { $0.text == "Ultra 20x" && $0.access == .ultra20x } == true,
+                            "detected Ultra 20x renders as Ultra 20x tag") else { return 1 }
+            case .failure(let err):
+                fputs("FAIL: statusLine plan_tier fixture failed: \(err.localizedDescription)\n", stderr)
+                return 1
+            }
+            print("PASS: official CLI statusLine plan_tier detection")
             return 0
         } catch {
             fputs("FAIL: Could not run quota process fixtures: \(error)\n", stderr)
@@ -3340,10 +3789,17 @@ enum NativeSelfTest {
         guard check(NativeQuotaFetcher.computeBestSwitchCandidate(accounts: accts, activeKey: "A") == "B", "best switch candidate") else { return 1 }
         print("PASS: best switch candidate")
 
-        // 7. Test MenuBarGaugeRenderer
+        // 7. Test MenuBarGaugeRenderer and MenuBarTitleFormatter
         let img = MenuBarGaugeRenderer.renderImage(geminiPct: 85.0, claudePct: 15.0)
-        guard check(img.size.width == 24 && img.size.height == 18, "gauge image dimensions") else { return 1 }
-        print("PASS: MenuBarGaugeRenderer")
+        let attrTitle = MenuBarTitleFormatter.weeklyPairAttributedTitle(antigravityWeekly: 10.0, codexWeekly: 20)
+        guard check(img.size.width == 24 && img.size.height == 18, "gauge image dimensions"),
+              check(MenuBarTitleFormatter.weeklyPairText(antigravityWeekly: 10.0, codexWeekly: 20) == "A 10% · C 20%", "weekly pair formats both percentages"),
+              check(MenuBarTitleFormatter.weeklyPairText(antigravityWeekly: 99.94, codexWeekly: 100) == "A >99% · C 100%", "weekly pair preserves compact near-full formatting"),
+              check(MenuBarTitleFormatter.weeklyPairText(antigravityWeekly: nil, codexWeekly: 45) == "A — · C 45%", "weekly pair handles missing Antigravity quota"),
+              check(MenuBarTitleFormatter.weeklyPairText(antigravityWeekly: 86.0, codexWeekly: nil) == "A 86% · C —", "weekly pair handles missing Codex quota"),
+              check(attrTitle.string.contains("10%") && attrTitle.string.contains("20%") && attrTitle.string.filter({ $0 == "\u{FFFC}" }).count == 2,
+                    "attributed title includes both badge icons and percentages") else { return 1 }
+        print("PASS: MenuBarGaugeRenderer and MenuBarTitleFormatter")
 
         // 8. Test parsing of `agy -p /quota --output-format json`
         let quotaJSON = Data(#"""
@@ -3545,28 +4001,40 @@ enum NativeSelfTest {
         guard resetChecks.allSatisfy({ $0 }) else { return 1 }
         print("PASS: Time left and soonest-reset sorting")
 
-        // 16. Plan tags from the model lists the CLI reports
-        func accessUsage(gemini: [String]?, thirdParty: Bool = false) -> UsageInfo {
+        // 16. Plan tags from CLI-detected plan_tier and model lists
+        func accessUsage(gemini: [String]?, thirdParty: Bool = false, detectedTier: String? = nil) -> UsageInfo {
             func pool(_ group: String, _ models: [String]?) -> QuotaPool {
                 QuotaPool(name: group, groupName: group, windowLabel: "5h limit", usedPct: 0, remainingPct: 100, resetsIn: nil, resetTime: nil, resetShort: nil, resetSecs: nil, resetIso: nil, models: models)
             }
             let pools = [pool("Gemini Models", gemini)] + (thirdParty ? [pool("Claude and GPT models", ["Claude Opus 5.5"])] : [])
-            return UsageInfo(email: nil, tier: "", daily: nil, weekly: nil, pools: pools)
+            return UsageInfo(email: nil, tier: detectedTier ?? "", detectedTier: detectedTier, daily: nil, weekly: nil, pools: pools)
         }
         let proUsage = accessUsage(gemini: ["Gemini Neon", "Gemini Carbon", "Gemini Helium", "Gemini Hydrogen"], thirdParty: true)
         let basicUsage = accessUsage(gemini: ["Gemini Helium", "Gemini Hydrogen"])
+        let ultraUsage = accessUsage(gemini: ["Gemini Neon", "Gemini Carbon", "Gemini Helium", "Gemini Hydrogen"], thirdParty: true, detectedTier: "Google AI Ultra")
+        let ultra5xUsage = accessUsage(gemini: ["Gemini Neon", "Gemini Carbon"], thirdParty: true, detectedTier: "Google AI Ultra (5x)")
+        let ultra20xUsage = accessUsage(gemini: ["Gemini Neon", "Gemini Carbon"], thirdParty: true, detectedTier: "Google AI Ultra 20x")
+        let proTrialBasic = accessUsage(gemini: ["Gemini Helium", "Gemini Hydrogen"], detectedTier: "Google AI Pro · Trial")
+        let proTrialDevice = accessUsage(gemini: ["Gemini Neon", "Gemini Helium"], thirdParty: true, detectedTier: "Google AI Pro · Trial")
         let tagChecks = [
             check(PlanTag(planLabel: "", usage: proUsage)?.text == "Pro", "Neon access is tagged Pro"),
             check(PlanTag(planLabel: "", usage: basicUsage)?.text == "Basic", "Helium-only access is tagged Basic"),
+            check(PlanTag(planLabel: "", usage: ultraUsage).map { $0.text == "Ultra" && $0.access == .ultra } == true, "CLI-detected Google AI Ultra is tagged Ultra"),
+            check(PlanTag(planLabel: "", usage: ultra5xUsage).map { $0.text == "Ultra 5x" && $0.access == .ultra5x } == true, "CLI-detected Ultra 5x is tagged Ultra 5x"),
+            check(PlanTag(planLabel: "", usage: ultra20xUsage).map { $0.text == "Ultra 20x" && $0.access == .ultra20x } == true, "CLI-detected Ultra 20x is tagged Ultra 20x"),
+            check(PlanTag(planLabel: "", usage: proTrialBasic).map { $0.text == "Pro Trial" && $0.access == .basic } == true, "standard Pro Trial stays Basic access"),
+            check(PlanTag(planLabel: "", usage: proTrialDevice).map { $0.text == "Pro Trial" && $0.access == .pro } == true, "device-eligible Pro Trial keeps Pro access"),
             check(QuotaHelpers.modelAccess(accessUsage(gemini: ["Gemini Neon"])) == .pro, "Neon alone is Pro access"),
             check(QuotaHelpers.modelAccess(accessUsage(gemini: nil, thirdParty: true)) == .pro, "third-party models are Pro access"),
             check(PlanTag(planLabel: "", usage: accessUsage(gemini: nil)) == nil, "missing model list has no tag"),
             check(PlanTag(planLabel: "", usage: accessUsage(gemini: ["Gemini Future"])) == nil, "unknown models have no tag"),
             check(PlanTag(planLabel: "", usage: nil) == nil, "unchecked account has no tag"),
             check(PlanTag(planLabel: "Antigravity Ultra", usage: basicUsage).map { $0.text == "Ultra" && $0.access == .ultra } == true, "manual Ultra label wins"),
-            check(PlanTag(planLabel: "Free", usage: proUsage).map { $0.text == "Free" && $0.access == .basic } == true, "manual Free label wins"),
-            check(PlanTag.choiceTitle("", usage: basicUsage) == "Auto (Basic)" && PlanTag.choiceTitle("", usage: nil) == "Auto", "Auto choice names the detected access"),
-            check(PlanTag.choiceTitle("Antigravity Ultra", usage: proUsage) == "Ultra", "plan choice uses the short name")
+            check(PlanTag(planLabel: "Antigravity Ultra 5x", usage: ultraUsage).map { $0.text == "Ultra 5x" && $0.access == .ultra5x } == true, "manual Ultra 5x label wins"),
+            check(PlanTag(planLabel: "Antigravity Ultra 20x", usage: ultraUsage).map { $0.text == "Ultra 20x" && $0.access == .ultra20x } == true, "manual Ultra 20x label wins"),
+            check(PlanTag(planLabel: "Free", usage: ultraUsage).map { $0.text == "Free" && $0.access == .basic } == true, "manual Free label wins over detected Ultra"),
+            check(PlanTag.choiceTitle("", usage: ultraUsage) == "Auto (Ultra)" && PlanTag.choiceTitle("", usage: basicUsage) == "Auto (Basic)" && PlanTag.choiceTitle("", usage: nil) == "Auto", "Auto choice names the detected plan"),
+            check(PlanTag.choiceTitle("Antigravity Ultra 20x", usage: proUsage) == "Ultra 20x", "plan choice uses the short name")
         ]
         guard tagChecks.allSatisfy({ $0 }) else { return 1 }
         print("PASS: Account plan tags")

@@ -684,6 +684,49 @@ class SwitcherCoreTestSuite(unittest.TestCase):
         self.assertEqual(status["active_key"], "rotated-account@example.invalid")
         self.assertFalse(status["active_session_unsaved"])
 
+    def test_statusline_plan_tier_detection_and_premium_classification(self):
+        tok = make_fake_token("ya29.ultra", "1//ultra_rf")
+        self.store[(sc.KEYCHAIN_ACTIVE_SERVICE, sc.KEYCHAIN_ACTIVE_ACCOUNT)] = tok
+        with patch.object(sc, "extract_email_from_token", return_value="ultra@example.invalid"):
+            self.assertTrue(sc.save_current_account(custom_label="UltraAcct", quiet=True))
+
+        program = Path(self.tmpdir) / "agy"
+        program.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '-p' in args and '/quota' in args:\n"
+            "    print(json.dumps(" + repr(AGY_QUOTA_SAMPLE) + "))\n"
+            "    sys.exit(0)\n"
+            "if '--settings' in args:\n"
+            "    cfg = json.loads(args[args.index('--settings') + 1])\n"
+            "    subprocess.run([cfg['statusLine']['command']], input=json.dumps({'plan_tier': 'Google AI Ultra 5x'}), text=True, check=True)\n"
+            "    sys.exit(0)\n"
+        )
+        program.chmod(0o700)
+
+        with patch.object(sc, "find_agy_executable", return_value=str(program)):
+            payload = sc.get_status_payload(force_refresh=True)
+
+        acct = payload["accounts"][0]
+        self.assertEqual(acct["usage"]["detected_tier"], "Google AI Ultra 5x")
+        self.assertEqual(acct["usage"]["tier"], "Google AI Ultra 5x")
+        self.assertTrue(sc._is_premium_account(acct))
+        # Manual override wins over detected_tier; clearing restores detected_tier
+        self.assertTrue(sc.set_account_plan("UltraAcct", "Antigravity Ultra 20x"))
+        self.assertEqual(sc.get_status_payload(cached_only=True)["accounts"][0]["usage"]["tier"], "Antigravity Ultra 20x")
+        self.assertTrue(sc.set_account_plan("UltraAcct", ""))
+        self.assertEqual(sc.get_status_payload(cached_only=True)["accounts"][0]["usage"]["tier"], "Google AI Ultra 5x")
+        # Standard Pro Trial (Helium/Hydrogen only) is not treated as premium
+        trial_basic = {
+            "plan_label": "",
+            "usage": {
+                "detected_tier": "Google AI Pro · Trial",
+                "pools": [{"group_name": "Gemini Models", "models": ["Gemini Helium", "Gemini Hydrogen"]}],
+            },
+        }
+        self.assertFalse(sc._is_premium_account(trial_basic))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

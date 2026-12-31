@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -125,6 +126,25 @@ struct CodexProfiles: Sendable {
             try fm.removeItem(at: url)
             return true
         } catch { return false }
+    }
+
+    /// Reserve a 5-hour timer-start attempt on disk before launching `codex exec`.
+    func reserveTimerStart(identifier: String, now: Date = Date()) throws -> Bool {
+        try withLock {
+            let url = root.appendingPathComponent("timer_attempts.json")
+            var attempts: [String: Date] = [:]
+            if fm.fileExists(atPath: url.path) {
+                attempts = try JSONDecoder().decode([String: Date].self, from: Data(contentsOf: url))
+            }
+            attempts = attempts.filter { now.timeIntervalSince($0.value) < 5 * 3600 }
+            let digest = SHA256.hash(data: Data(identifier.utf8)).map { String(format: "%02x", $0) }.joined()
+            guard attempts[digest] == nil else { return false }
+            attempts[digest] = now
+            let data = try JSONEncoder().encode(attempts)
+            try data.write(to: url, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
+        }
     }
 
     // Terminal may inherit a different CODEX_HOME from its shell startup files.

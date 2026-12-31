@@ -332,6 +332,38 @@ struct CodexLoginTests {
         try await wait { !cold.busy && cold.login == nil }
         let saved = try coldStore.load()
         precondition(saved.saved.count == 1 && saved.selected == nil && cold.selectedID == nil)
+
+        // Persistent 5h timer cooldown blocks duplicate triggers for 5 hours and resets afterwards.
+        let tStart = Date(timeIntervalSince1970: 1_800_000_000)
+        let firstAttempt = try coldStore.reserveTimerStart(identifier: "email:plus@example.invalid:", now: tStart)
+        let duplicateAttempt = try coldStore.reserveTimerStart(identifier: "email:plus@example.invalid:", now: tStart.addingTimeInterval(3600))
+        let otherAccount = try coldStore.reserveTimerStart(identifier: "email:other@example.invalid:", now: tStart.addingTimeInterval(3600))
+        let afterWindow = try coldStore.reserveTimerStart(identifier: "email:plus@example.invalid:", now: tStart.addingTimeInterval(18001))
+        precondition(firstAttempt && !duplicateAttempt && otherAccount && afterWindow)
+
+        // End-to-end test of CodexTransport.runTimerPrompt (including CLI arg fallback and CODEX_HOME isolation).
+        let timerLog = tmp.appendingPathComponent("codex-timer-args.log")
+        let timerStub = tmp.appendingPathComponent("codex-timer-stub")
+        try """
+        #!/bin/sh
+        echo "$CODEX_HOME|$*" >> "\(timerLog.path)"
+        case "$*" in
+            *--ignore-user-config*)
+                echo "error: unexpected argument '--ignore-user-config' found" >&2
+                exit 2
+                ;;
+        esac
+        exit 0
+        """.write(to: timerStub, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: timerStub.path)
+        var promptResult: Result<Void, Error>?
+        CodexTransport.runTimerPrompt(home: original, executable: timerStub, timeout: 5) { promptResult = $0 }
+        try await wait { promptResult != nil }
+        guard case .success = promptResult else { fatalError("Expected runTimerPrompt fallback to succeed") }
+        let loggedCalls = try String(contentsOf: timerLog, encoding: .utf8).split(separator: "\n")
+        precondition(loggedCalls.count == 2)
+        precondition(loggedCalls[0].hasPrefix("\(original.path)|exec --ephemeral"))
+        precondition(loggedCalls[1].hasPrefix("\(original.path)|exec --ephemeral") && !loggedCalls[1].contains("--ignore-user-config"))
         print("Codex login, cancellation, bounded refresh, retry, switching, T3 sync and recovery tests passed")
     }
 }

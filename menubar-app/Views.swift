@@ -531,12 +531,28 @@ struct PlanTagView: View {
     let tag: PlanTag
     @Environment(\.colorScheme) private var colorScheme
 
-    private var isUltra: Bool { tag.access == .ultra }
+    private var isUltra: Bool { tag.access.isUltra }
     private var color: Color {
         switch tag.access {
-        case .ultra: return .indigo
+        case .ultra20x: return .pink
+        case .ultra5x, .ultra: return .indigo
         case .pro: return .purple
         case .basic: return .teal
+        }
+    }
+
+    @ViewBuilder
+    private var backgroundFill: some View {
+        if tag.access == .ultra20x {
+            Capsule().fill(
+                LinearGradient(
+                    colors: [Color(red: 0.36, green: 0.22, blue: 0.88), Color(red: 0.78, green: 0.20, blue: 0.58)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
+        } else {
+            Capsule().fill(color.opacity(isUltra ? 1 : colorScheme == .dark ? 0.42 : 0.24))
         }
     }
 
@@ -547,7 +563,7 @@ struct PlanTagView: View {
             .lineLimit(1)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
-            .background(Capsule().fill(color.opacity(isUltra ? 1 : colorScheme == .dark ? 0.42 : 0.24)))
+            .background(backgroundFill)
             .overlay(Capsule().strokeBorder(color.opacity(0.7), lineWidth: 0.75))
             .fixedSize()
             .help(tag.detail)
@@ -786,7 +802,7 @@ struct ExpandedBreakdownView: View {
                 }
                 .controlSize(.small)
                 .fixedSize()
-                .help("Set this account's plan. Ultra can't be detected automatically.")
+                .help("Auto detects Free, Pro, Pro Trial, and Ultra from the Antigravity CLI. Choose Ultra 5x or Ultra 20x manually if the CLI reports only Ultra.")
                 .accessibilityLabel("Plan for \(account.displayTitle)")
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill")
@@ -1217,7 +1233,7 @@ struct ManageAccountsView: View {
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("Set plan for \(acc.label)")
-                    .help("Set plan (Pro, Ultra, Free)")
+                    .help("Set plan (Auto, Pro, Ultra, Ultra 5x, Ultra 20x, Free)")
 
                     Button {
                         local.renamingKey = acc.key
@@ -1252,29 +1268,24 @@ struct ManageAccountsView: View {
             }
 
             if local.editingPlanKey == acc.key {
-                HStack(spacing: 5) {
-                    Text("Plan:")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                    ForEach(PlanTag.choices, id: \.self) { choice in
-                        let title = PlanTag.choiceTitle(choice, usage: acc.usage)
-                        let selected = acc.planLabel == choice
-                        Button {
-                            Task {
-                                await store.setPlanLabel(acc.key, plan: choice)
-                                local.editingPlanKey = nil
-                            }
-                        } label: {
-                            if selected {
-                                Label(title, systemImage: "checkmark").labelStyle(.titleAndIcon)
-                            } else {
-                                Text(title)
-                            }
+                let primaryChoices = ["", "Antigravity Pro", "Free"]
+                let ultraChoices = ["Antigravity Ultra", "Antigravity Ultra 5x", "Antigravity Ultra 20x"]
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text("Plan:")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                        ForEach(primaryChoices, id: \.self) { choice in
+                            planChoiceButton(choice, for: acc)
                         }
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .buttonStyle(.bordered)
-                        .tint(selected ? .accentColor : nil)
-                        .controlSize(.mini)
+                    }
+                    HStack(spacing: 5) {
+                        Text("Ultra:")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                        ForEach(ultraChoices, id: \.self) { choice in
+                            planChoiceButton(choice, for: acc)
+                        }
                     }
                 }
             }
@@ -1302,6 +1313,27 @@ struct ManageAccountsView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.04))
         )
+    }
+
+    private func planChoiceButton(_ choice: String, for acc: AccountItem) -> some View {
+        let title = PlanTag.choiceTitle(choice, usage: acc.usage)
+        let selected = acc.planLabel == choice
+        return Button {
+            Task {
+                await store.setPlanLabel(acc.key, plan: choice)
+                local.editingPlanKey = nil
+            }
+        } label: {
+            if selected {
+                Label(title, systemImage: "checkmark").labelStyle(.titleAndIcon)
+            } else {
+                Text(title)
+            }
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .buttonStyle(.bordered)
+        .tint(selected ? .accentColor : nil)
+        .controlSize(.mini)
     }
 }
 
@@ -1557,7 +1589,7 @@ struct SettingsView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 115)
+                    .frame(width: 125)
                 }
 
                 Toggle("Global shortcut (⌥⌘A)", isOn: $store.enableGlobalHotkey)
@@ -1599,6 +1631,10 @@ struct SettingsView: View {
 
                 Divider().opacity(0.45)
 
+                CodexTimerSettingsSection(enabled: $store.autoStartCodex5h, codex: store.codex)
+
+                Divider().opacity(0.45)
+
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield.fill")
                         .foregroundColor(.green)
@@ -1633,6 +1669,27 @@ struct SettingsView: View {
                 }
             }
             .padding(14)
+        }
+    }
+}
+
+private struct CodexTimerSettingsSection: View {
+    @Binding var enabled: Bool
+    @ObservedObject var codex: CodexModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("Auto-start 5h Codex timer", isOn: $enabled)
+                .font(.system(size: 12.5))
+            Text("Send a short ephemeral prompt via the official Codex CLI when a ChatGPT account's 5h window is 100% idle (with weekly quota left), at most once every 5 hours per account. Uses a little quota.")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if enabled {
+                Text(codex.timerStartStatus ?? "Waiting for the next check (about every 5 minutes).")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

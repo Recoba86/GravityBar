@@ -29,6 +29,23 @@ struct CodexAccount: Equatable {
 struct CodexQuota: Equatable {
     let windows: [CodexWindow]
 
+    var fiveHourWindow: CodexWindow? {
+        windows.first { $0.label.lowercased() == "5h" }
+    }
+
+    var weeklyRemaining: Int? {
+        if let sevenDay = windows.first(where: { $0.label.lowercased() == "7d" }) {
+            return sevenDay.remaining
+        }
+        if let weekly = windows.first(where: {
+            let lower = $0.label.lowercased()
+            return lower.hasSuffix("d") || lower.contains("week") || lower == "secondary"
+        }) {
+            return weekly.remaining
+        }
+        return nil
+    }
+
     init(result: [String: Any]) {
         let buckets = result["rateLimitsByLimitId"] as? [String: Any]
         let limits = buckets?["codex"] as? [String: Any] ?? result["rateLimits"] as? [String: Any]
@@ -60,4 +77,50 @@ struct CodexWindow: Equatable {
     let label: String
     let remaining: Int
     let resetsAt: Date?
+}
+
+enum CodexTimerCheck {
+    struct Observation: Equatable {
+        let quota: CodexQuota
+        let observedAt: Date
+    }
+
+    static func accountIdentifier(account: CodexAccount, profileID: UUID?) -> String {
+        if let userID = account.userID, !userID.isEmpty {
+            return "user:\(userID):\(account.workspaceID ?? "")"
+        }
+        let email = account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !email.isEmpty {
+            return "email:\(email):\(account.workspaceID ?? "")"
+        }
+        return "profile:\(profileID?.uuidString ?? "default")"
+    }
+
+    /// Eligible when a ChatGPT Codex account has a 5-hour window at 100% remaining,
+    /// has weekly quota left (when reported), and its 5-hour timer is not already running.
+    static func canStart(
+        account: CodexAccount?,
+        quota: CodexQuota,
+        previous: Observation? = nil,
+        now: Date = Date()
+    ) -> Bool {
+        guard let account, account.isChatGPT else { return false }
+        guard let fiveHour = quota.fiveHourWindow, fiveHour.remaining == 100 else { return false }
+        if let weekly = quota.weeklyRemaining, weekly <= 0 { return false }
+        guard let reset = fiveHour.resetsAt else { return true }
+        if reset <= now { return true }
+
+        // Like Antigravity, an idle 5h Codex window reports a moving "now + 5h" placeholder.
+        // Require two observations so a real active window that rounded to 0% used never re-triggers.
+        guard let previous,
+              let priorFive = previous.quota.fiveHourWindow,
+              priorFive.remaining == 100,
+              let priorReset = priorFive.resetsAt else { return false }
+        let elapsed = now.timeIntervalSince(previous.observedAt)
+        let duration: TimeInterval = 5 * 3600
+        return (15...900).contains(elapsed)
+            && abs(priorReset.timeIntervalSince(previous.observedAt) - duration) <= 15
+            && abs(reset.timeIntervalSince(now) - duration) <= 15
+            && abs(reset.timeIntervalSince(priorReset) - elapsed) <= 15
+    }
 }
